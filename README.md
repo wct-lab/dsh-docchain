@@ -16,6 +16,7 @@ Apart from `deep-research-advanced` (a pure instruction workflow with no script)
 | `docchain_topic_info` | List topics with pagination and a name-or-id keyword filter |
 | `docchain_meta_search` | Filter documents by custom metadata fields (string/number/time, AND / OR groups) |
 | `docchain_upload` | Upload a file, or a folder's top-level files, to a topic |
+| `docchain_similar_docs` | Document dedup: find mutually duplicate document groups within a scope (full library by default) |
 | `docchain_image_search` | Image-to-image search with a local picture |
 | `docchain_image_describe` | Turn a document's images into text: describe each image and save a sidecar description markdown |
 | `doc2markdown` | Convert docx/doc/pdf/pptx/xlsx/images and more to Markdown |
@@ -34,6 +35,7 @@ Apart from `deep-research-advanced` (a pure instruction workflow with no script)
 | `docchain-meta-search` | SKILL.md + Node.js script | Query documents by custom metadata fields (string/number/time, exact and range; tool: `docchain_meta_search`) |
 | `docchain-topic-info` | SKILL.md + Node.js script | List docchain topics with pagination and a name-or-id keyword filter (tool: `docchain_topic_info`) |
 | `docchain-upload` | SKILL.md + Node.js script | Upload a local file or a whole folder to a given docchain topic in bulk (tool: `docchain_upload`) |
+| `docchain-similar-docs` | SKILL.md | Document dedup: find mutually duplicate document groups within a scope (tool: `docchain_similar_docs`) |
 | `doc2markdown` | SKILL.md + Node.js script | Convert docx/doc/pdf/pptx/xlsx/images and many more formats to Markdown via the docchain parsing service (tool: `doc2markdown`) |
 | `docchain-image-search` | SKILL.md + Node.js script | Find similar images by example (tool: `docchain_image_search`) |
 | `docchain-image-describe` | SKILL.md + Node.js script | Turn a document's images into text: describe each image (flowcharts come out as a `plantuml` sketch) and save a sidecar description markdown, leaving the main md untouched (tool: `docchain_image_describe`) |
@@ -170,6 +172,7 @@ Every script-backed capability is registered as a DSH tool, so the model calls i
 | `docchain_topic_info` | `page` / `size` / `keyword`, all optional |
 | `docchain_meta_search` | `conditions` as `[{field, op, value}]` (AND), `or_groups` (OR inside, AND across); `list_fields: true` lists fields |
 | `docchain_upload` | `path` + `topic_id` required; `mode` is `file` or `folder` (top level only) |
+| `docchain_similar_docs` | All parameters optional. **Only `topic_ids` narrows the scope**; omit it for a full-library scan (55k docs, ~8–9 min). `doc_ids` does not change the scope — groups containing them are pinned to the top. Invalid IDs raise an error instead of silently widening the scan |
 | `docchain_image_search` | `image` required; omitted `topic_ids` falls back to the page's selected topics; `all` scans everything |
 | `docchain_image_describe` | `doc_ids` processes directly; `keyword` alone returns **candidates only**; `read` returns an already-generated description md; `list_models` lists usable vision models; batches of >1 need `confirm` |
 | `doc2markdown` | `file_path` required; `action` is `convert` or `check`; `md_only` exports a single md |
@@ -366,6 +369,51 @@ The CLI uses `VISION_BASE_URL` / `VISION_MODEL` / `VISION_JUDGE_MODEL` / `VISION
 > 当前没有可使用的视觉模型，请更换 API key 选择可使用的视觉模型。
 
 That avoids making the user pick something that cannot work.
+
+### docchain-similar-docs — document dedup and duplicate groups
+
+Finds **groups of mutually duplicate documents** within a given scope and outputs a group list: group 1 {A,B,C}, group 2 {D,E}, ...
+
+**Data source**: the `simhash` field returned by `POST /v1/doc_info/meta_field_query`. The tool fetches fingerprints in bulk per topic and computes 64-bit Hamming distance **locally**; distance ≤ 3 counts as a duplicate.
+
+> Earlier versions queried `GET /v1/doc/similar` per document. That was unusable: it returns 0 rows for every document indexed before the deployment (not "no duplicates" — it simply cannot see them) and caps results at a fixed count per document, which shreds one duplicate batch into several overlapping fragments.
+
+Grouping is **independent of topics** — two documents in different topics are grouped together whenever their fingerprints are close.
+
+**Usage**:
+
+- "which documents in the library are duplicates" → pass nothing, **full-library scan**
+- "any duplicates in test1011" → `topic_ids: [10904]`
+- "who duplicates 140177" → `doc_ids: [140177]` (still a full-library scan; its group is pinned to the top)
+- "who duplicates 140177 inside test1011" → `topic_ids` + `doc_ids` (scope decided by topic_ids)
+
+**Only `topic_ids` narrows the scope.** `doc_ids` never does — the same file uploaded into several topics is exactly what dedup should surface. Invalid IDs (`topic_ids: [0]`, `["abc"]`) raise an error rather than silently falling back to a full-library scan.
+
+**Cost**: a full-library scan measured 55,703 documents across 2,918 topics: about 8–9 minutes. A few topics take a few hundred milliseconds. **Always pass `topic_ids` when the user names a topic.**
+
+**Two independent confidence dimensions** are reported per group, because "in the same group" does not by itself mean "the same file":
+
+- `group_type` — whether similarity holds **pairwise**. Union-find components do not guarantee it: A~B and B~C can both hold while A and C differ by 5 bits. `pairwise` = every pair meets the threshold; `chain` = some members are linked only through others. Each group also carries `pair_count` / `possible_pair_count` / `pair_coverage`.
+- `dup_confidence` — whether identical fingerprints really mean the same file. simhash compresses a whole document into 64 bits, so equal fingerprints do **not** imply equal content. Judged from metadata only, with no extra requests and no body fetching:
+  - `high` — filename stem **and** file size both identical (a genuine copy);
+  - `verify` — either differs (an alternate save, a revision, or a reused template — a human must look);
+  - `homogeneous` — every file is tiny and the names all differ (short text collapses onto the same fingerprint; **probably not duplicates**, sorted to the end of the report).
+
+  Each group carries `dup_confidence_reason`, e.g. `文件大小有 4 种（19.9 KB–27.7 KB）`.
+
+**Scan status** is reported as `scope.status`: `complete`, `partial` (some topics failed, were truncated, or documents lack fingerprints) or `failed`. Empty results carry an `outcome` of `empty` / `no_fingerprint` / `partial_no_group` / `all_failed` / `no_group` — "could not check" is never reported as "no duplicates".
+
+**Statistics** are split so they cannot be conflated: `topic_count` (topics), `total_reported_docs` (documents), `scanned_docs`, `valid_simhash_docs`, `without_simhash`, `invalid_simhash`, `coverage_rate`. Documents without a usable fingerprint are listed in a dedicated "not compared" section of the report.
+
+**Hamming distance is shown in the group header only**: it is a property of a *pair* of documents, not of a single document (3 members have 3 values, 10 members have 45). The header gives the range over **direct** similar pairs (not over all members — in a chain group the two ends may exceed the threshold), plus the fingerprint agreement rate `(1 - distance/64) x 100`, which is **not** a text-similarity score. The fingerprint is 64-bit: 0→100%, 1→98.44%, 2→96.88%, 3→95.31%.
+
+**Report**: an HTML file whose name encodes the scope (`-全库`, `-主题-10904`), so different scans never overwrite each other. Markdown is the fallback when the HTML write fails. Above 40 groups the payload is slimmed (`payload_slimmed: true`) — only the first 40 groups with 5 sample members each are returned; the complete list stays in the report file.
+
+**Known limits**:
+
+1. About one third of documents have no simhash fingerprint (18,736 of 55,703 measured) and cannot be compared; they are listed separately in the report.
+2. Only documents whose fingerprints are close are found; paraphrases, translations and synonyms are not recognised.
+3. `dup_confidence` is a **flag, not a verdict** — it separates "very likely a duplicate" from "very likely not", and cannot replace human review. Metadata cannot tell four re-saves of one file apart, so those are reported as `verify`.
 
 ### deep-research-advanced — multi-subagent deep research
 

@@ -16,6 +16,7 @@
 | `docchain_topic_info` | 查询主题列表，支持分页与名称/ID 关键字过滤 |
 | `docchain_meta_search` | 按自定义元数据字段筛选文档（字符串/数值/时间，AND / OR 组） |
 | `docchain_upload` | 把文件或文件夹（仅顶层）批量上传到指定主题 |
+| `docchain_similar_docs` | 文档查重：在指定范围内找出互为重复的文档组（默认全库），输出分组名单 |
 | `docchain_image_search` | 图搜图：用本地图片检索相似图片 |
 | `docchain_image_describe` | 文档图片转文字：逐张生成中文描述（流程图改出 PlantUML 草图）并写成旁路描述 md |
 | `doc2markdown` | 把 docx/doc/pdf/pptx/xlsx/图片等解析为 Markdown |
@@ -34,6 +35,7 @@
 | `docchain-meta-search` | SKILL.md + Node.js 脚本 | 按自定义元数据字段查询文档（字符串/数值/时间，精确与范围；工具 `docchain_meta_search`） |
 | `docchain-topic-info` | SKILL.md + Node.js 脚本 | 查询 docchain 主题列表，支持分页与名称/ID 关键字过滤（工具 `docchain_topic_info`） |
 | `docchain-upload` | SKILL.md + Node.js 脚本 | 把本地文件或整个文件夹批量上传到指定 docchain 主题（工具 `docchain_upload`） |
+| `docchain-similar-docs` | SKILL.md | 文档查重：在指定范围内找出互为重复的文档组，输出分组名单（工具 `docchain_similar_docs`） |
 | `doc2markdown` | SKILL.md + Node.js 脚本 | 把 docx/doc/pdf/pptx/xlsx/图片等常见格式解析为 Markdown（工具 `doc2markdown`） |
 | `docchain-image-search` | SKILL.md + Node.js 脚本 | 图搜图：给一张图，找库里相似的图片（工具 `docchain_image_search`） |
 | `docchain-image-describe` | SKILL.md + Node.js 脚本 | 文档图片转文字：逐张图片生成中文描述（流程图/架构图改出 PlantUML 草图）并写成旁路描述 md，主 md 不动（工具 `docchain_image_describe`） |
@@ -170,6 +172,7 @@ Bundle 插入一个 Host 插件（`dsh-docchain`），激活时在 `ctx.skills` 
 | `docchain_topic_info` | `page` / `size` / `keyword` 都可选 |
 | `docchain_meta_search` | `conditions` 为 `[{field, op, value}]`（AND）、`or_groups` 组内 OR 组间 AND；`list_fields: true` 列字段 |
 | `docchain_upload` | `path` + `topic_id` 必填；`mode` 取 `file`/`folder`（仅顶层） |
+| `docchain_similar_docs` | 全部参数可选。**只有 `topic_ids` 能收窄范围**；省略则全库扫描（5.5 万篇约 8–9 分钟）。`doc_ids` 不改变范围，只把含这些文档的组置顶。非法 ID 直接报错，不会悄悄扩大成全库 |
 | `docchain_image_search` | `image` 必填；`topic_ids` 省略则用配置页选中主题；`all` 扫全库 |
 | `docchain_image_describe` | `doc_ids` 直接处理；只给 `keyword` 时**仅返回候选**；`read` 读回已生成的描述 md；`list_models` 看可用视觉模型；批量 >1 篇需 `confirm` |
 | `doc2markdown` | `file_path` 必填；`action` 取 `convert`/`check`；`md_only` 只导出单个 md |
@@ -364,6 +367,91 @@ CLI 用环境变量：`VISION_BASE_URL` / `VISION_MODEL` / `VISION_JUDGE_MODEL` 
 > 当前没有可使用的视觉模型，请更换 API key 选择可使用的视觉模型。
 
 这样不会让用户白点一次再撞墙。
+
+### docchain-similar-docs（文档查重 / 重复分组）
+
+在指定范围内找出**互为重复的文档组**，输出分组名单：第 1 组 {A,B,C}、第 2 组 {D,E} …
+分组与主题无关——不同主题下的两篇文档只要指纹够近，就归入同一组。
+
+**数据来源**：`POST /v1/doc_info/meta_field_query` 返回记录里的 **`simhash` 字段**。
+工具批量取回指纹后在**本地算 64 位海明距离**，距离 ≤ 3 判为重复。
+
+> 早期版本逐篇调 `GET /v1/doc/similar`，结果不可用：部署前的存量文档该接口恒返回
+> 0 条（不是"没重复"，是查不出来），且每篇只回固定条数会把同一批文档拆碎。
+> 换成 `simhash` 字段后，实测全库 55,703 篇**全部取到**，其中 36,967 篇有指纹。
+
+**用法**：
+
+- "库里有哪些重复文档" → 不传参数，**全库扫描**（约 8–9 分钟）
+- "test1011 里有重复吗" → `topic_ids: [10904]`
+- "140177 跟谁重复" → `doc_ids: [140177]`（仍是全库扫描，含它那组置顶）
+- "140177 在 test1011 里跟谁重复" → `topic_ids` + `doc_ids`（范围由 topic_ids 决定）
+
+**只有 `topic_ids` 能收窄范围。** `doc_ids` 从不会收窄——同一个文件被传到多个主题正是查重最该发现的场景。
+非法 ID（`topic_ids: [0]`、`["abc"]`）直接报错，不会静默退回全库扫描。
+
+**两层可信度**，每层都不能省，因为"在同一组"不等于"是同一份文件"：
+
+- `group_type`——相似关系是否**两两成立**。并查集连通分量不保证：A~B、B~C 同时成立时，
+  A 与 C 可能差 5 位。`pairwise` = 组内任意两篇都满足阈值；`chain` = 部分成员只经他人间接相连。
+  每组另给 `pair_count` / `possible_pair_count` / `pair_coverage`。
+- `dup_confidence`——指纹相同是否真的**同一份文件**。simhash 把整篇压成 64 位，
+  指纹相同**不代表内容一样**。只用元数据判断，不加请求、不拉正文：
+  - `high`：文件名主干**和**文件大小都一致（真复制）；
+  - `verify`：两者有差异（另存、修订或模板套用，**要人看**）；
+  - `homogeneous`：全组文件都很小且文件名各异（短文本撞指纹，**大概率不是重复**，已排到报告末尾）。
+
+  每组带 `dup_confidence_reason`，如「文件大小有 4 种（19.9 KB–27.7 KB）」。
+
+**扫描状态**见 `scope.status`：`complete` / `partial`（有主题失败、截断或文档缺指纹）/ `failed`。
+空结果的 `outcome` 区分 `empty` / `no_fingerprint` / `partial_no_group` / `all_failed` / `no_group`——
+**"查不了"绝不报成"没有重复"**。
+
+**统计口径**分得清：`topic_count`（主题数）、`total_reported_docs`（文档数）、`scanned_docs`、
+`valid_simhash_docs`、`without_simhash`、`invalid_simhash`、`coverage_rate`。
+没有可用指纹的文档单列在报告「未参与检测的文档」一节。
+
+**报告分两个区**：
+
+```
+## 文档重复（N 组）        ← 在前
+## 图片/扫描件（M 组）     ← 在后，带核对提示
+```
+
+图片/扫描件（.jpg/.png/.pdf）的指纹来自 OCR，表单类证件的模板字段高度雷同，
+实测最大的组（814/369/161 篇）全是不同人的学籍验证报告、保密承诺函，
+所以隔离到后区并明确提示核对内容。
+
+**实测规模**（全库）：1,982 组、涉及 11,107 篇，其中 1,308 组是文档组、674 组含图片/扫描件。
+
+**接口语义（全部实测）**：
+
+- `meta_field_query` 的 **`page` 参数无效**，只能按 `topic_ids` 分片；
+- **`size` 必须按主题的 `total` 给足**，否则大主题被截断——
+  曾因固定 `size=1000` 导致全库只取到 28% 的数据；
+- `/v1/doc/similar` 的 `topic_id` 是**选择器不是过滤器**（不传恒返回 0 条），
+  只传 `topic_id` 不传 `doc_id` 会报 HTTP 422；
+- `/v1/doc/list` 的 `page` 同样无效、`size` 硬顶 10000。
+
+**位宽是 64 位**：91 条实测样本全部满足 `similarity = (1 − 距离/64) × 100`，
+即 0→100%、1→98.44%、2→96.88%、3→95.31%。
+
+**海明距离只标在组头**：它是一对文档的属性，不是单篇文档的属性（3 篇有 3 个值，
+10 篇有 45 个）。组头给的是**直接相似关系**的范围（不是组内任意两篇——链式组两端可能超阈值），
+另附指纹回归度 `(1 − 距离/64) × 100`，它**不是文本相似度**。
+
+**报告文件**：HTML，文件名带扫描范围（`-全库`、`-主题-10904`），不同扫描不会互相覆盖；
+HTML 写失败时降级为 Markdown。超过 40 组时 payload 精简（`payload_slimmed: true`），
+只返回前 40 组各 5 篇样例，完整名单在报告里。
+
+**已知限制**：
+
+1. **18,736 篇没有 simhash**（约 34%），多为短文档/图片，服务端未生成指纹，
+   这些文档无法参与比对，报告里单列成节；
+2. 只认指纹相近（距离 ≤ 3），改写、翻译、同义表述识别不了；
+3. 海明距离 0 只说明指纹相同，**不代表正文逐字相同**；
+4. `dup_confidence` 是**标记不是判定**——它区分"很可能重复"和"很可能不重复"，
+   不能替代人工核验。同一份文件另存了 4 个版本，元数据分不出来，只能标 `verify`。
 
 ### deep-research-advanced（高级深度研究）
 
