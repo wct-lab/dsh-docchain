@@ -15,3 +15,8 @@ skills/docchain_config.json
 # 图片描述自测时下载到仓库根的文档图片
 doc*_*.png
 doc*_*.jpg
+
+# 已归档的 skill 文档：这些能力已由原生工具承担，skill 是冗余的，
+# 改名成 .redundant 让它退出 skills 扫描（scanSkillBundles 只认字面的 SKILL.md）。
+# 文件保留在本地便于查阅，但不进版本库。
+**/SKILL.md.redundant

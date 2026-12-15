@@ -385,11 +385,13 @@ test('工具描述不再建议"先用 2 试跑"', () => {
   );
 });
 
-test('SKILL.md 不再把 max_images 当试跑手段推销', () => {
+test('SKILL.md 不再把 max_images 当试跑手段推销', (t) => {
   const fs = require('node:fs');
   const path = require('node:path');
+  // 这个 skill 已归档成 SKILL.md.redundant（能力由工具承担，skill 是冗余的）。
+  // 归档文件仍然被锁住：将来若有人把它改回 SKILL.md，这条断言照样要成立。
   const md = fs.readFileSync(
-    path.join(__dirname, '..', 'skills', 'docchain-image-describe', 'SKILL.md'),
+    path.join(__dirname, '..', 'skills', 'docchain-image-describe', 'SKILL.md.redundant'),
     'utf8',
   );
   assert.strictEqual(

@@ -13,10 +13,27 @@ const SOURCE = fs.readFileSync(
 
 /** 从源码里抠出 summarizeModelDesc，独立求值（不需要把整个工具模块初始化起来）。 */
 function loadSummarizer() {
-  const m = SOURCE.match(/function summarizeModelDesc[\s\S]*?\n}\n/);
-  assert.ok(m, '找不到 summarizeModelDesc，函数被改名了？');
+  // 用花括号配平截取，不依赖行尾格式：源码在 Windows 检出下是 CRLF，
+  // 写死 `\n}\n` 会在 CRLF 上整个匹配失败。
+  const start = SOURCE.indexOf('function summarizeModelDesc');
+  assert.ok(start >= 0, '找不到 summarizeModelDesc，函数被改名了？');
+  const open = SOURCE.indexOf('{', start);
+  let depth = 0;
+  let end = -1;
+  for (let i = open; i < SOURCE.length; i += 1) {
+    const ch = SOURCE[i];
+    if (ch === '{') depth += 1;
+    else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        end = i + 1;
+        break;
+      }
+    }
+  }
+  assert.ok(end > open, '找不到 summarizeModelDesc 的结束花括号');
   // eslint-disable-next-line no-new-func
-  return new Function(`${m[0]}; return summarizeModelDesc;`)();
+  return new Function(`${SOURCE.slice(start, end)}; return summarizeModelDesc;`)();
 }
 
 const summarize = loadSummarizer();

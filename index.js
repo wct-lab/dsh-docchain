@@ -190,6 +190,16 @@ export const Config = z.object({
     .string()
     .volatile()
     .description("Neo4j 连接地址（Bolt），如 neo4j://<host>:17687；保留供将来直连工具复用（当前无工具使用）"),
+  docchain_sensitive_extra_words: z
+    .string()
+    .volatile()
+    .description(
+      "临时追加的敏感词（逗号分隔），每项可写成「类别:词」（如 涉密文档:渠道返点表），不写类别按语义线索处理；与内置词库合并，不改动插件自带的词表",
+    ),
+  docchain_sensitive_ignore_case: z
+    .string()
+    .volatile()
+    .description("敏感词匹配是否忽略大小写与全角半角，取值 on / off，默认 on"),
   neo4j_user: z.string().volatile().description("Neo4j 用户名，默认 neo4j"),
   neo4j_password: z.string().volatile().description("Neo4j 密码；保留供将来直连工具复用（当前图谱工具全部走 API，无需此字段）"),
   neo4j_database: z.string().volatile().description("Neo4j 数据库名，默认 neo4j"),
@@ -608,6 +618,13 @@ async function materializeServiceConfig(ctx, config) {
   if (visionDiagram) next.docchain_vision_diagram = visionDiagram;
   const visionJudge = readField(config, "docchain_vision_judge_model");
   if (visionJudge) next.docchain_vision_judge_model = visionJudge;
+  // Sensitive-word scan settings travel with the projection too, so a CLI run
+  // sees the same rule library the tool uses instead of silently falling back
+  // to the built-in word list.
+  const sensitiveExtraWords = readField(config, "docchain_sensitive_extra_words");
+  if (sensitiveExtraWords) next.docchain_sensitive_extra_words = sensitiveExtraWords;
+  const sensitiveIgnoreCase = readField(config, "docchain_sensitive_ignore_case");
+  if (sensitiveIgnoreCase) next.docchain_sensitive_ignore_case = sensitiveIgnoreCase;
   const rendered = `${JSON.stringify(next, null, 2)}\n`;
   if (current === rendered) return; // unchanged; no rewrite, no log
   try {
@@ -659,6 +676,14 @@ async function resolveToolServiceConfig(ctx, config) {
     docchain_url: process.env.DOCCHAIN_URL || configuredUrl || "",
     docchain_api_key: process.env.DOCCHAIN_API_KEY || key || "",
     topicIds: environment && Array.isArray(environment.topics) ? environment.topics.map((topic) => topic.id) : [],
+    // Sensitive-word scan: the word list is built into the plugin, so only the
+    // optional extra words and the case/width folding switch are configurable.
+    // Read fresh on every call, so an edit reaches the next call without a restart.
+    sensitive_extra_words: readField(config, "docchain_sensitive_extra_words")
+      .split(",")
+      .map((word) => word.trim())
+      .filter(Boolean),
+    sensitive_ignore_case: readField(config, "docchain_sensitive_ignore_case").toLowerCase() !== "off",
     neo4j: {
       uri: process.env.NEO4J_URI || readField(config, "neo4j_uri") || "",
       user: process.env.NEO4J_USER || readField(config, "neo4j_user") || "neo4j",

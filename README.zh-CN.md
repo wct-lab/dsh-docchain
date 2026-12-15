@@ -17,6 +17,7 @@
 | `docchain_meta_search` | 按自定义元数据字段筛选文档（字符串/数值/时间，AND / OR 组） |
 | `docchain_upload` | 把文件或文件夹（仅顶层）批量上传到指定主题 |
 | `docchain_similar_docs` | 文档查重：在指定范围内找出互为重复的文档组（默认全库），输出分组名单 |
+| `docchain_sensitive_scan` | 敏感词扫描：找出哪些文档里出现了哪些敏感词（默认全库），词条为插件内置 |
 | `docchain_image_search` | 图搜图：用本地图片检索相似图片 |
 | `docchain_image_describe` | 文档图片转文字：逐张生成中文描述（流程图改出 PlantUML 草图）并写成旁路描述 md |
 | `doc2markdown` | 把 docx/doc/pdf/pptx/xlsx/图片等解析为 Markdown |
@@ -27,20 +28,15 @@
 | `docchain_kg_delete_node` | 删除节点（连带其关系），走 DocChain API |
 | `docchain_kg_delete_relation` | 删除关系，走 DocChain API |
 
+**哪些还注册成技能**：上表里的检索/上传/转换/查重能力已经有原生工具，模型直接看得到工具，再给一份 SKILL.md 只是把同一套参数说明重复一遍，因此这些目录下的 `SKILL.md` 已改名为 `SKILL.md.redundant` 归档——扫描时被当作普通资源目录跳过，不再注册为技能。**`scripts/` 保持原样**，因为工具进程内 `require` 的就是这些脚本，两条路径共用同一份实现。
+
+只有以下三个仍是技能（都是提示词承载的规则，工具 schema 表达不了）：
+
 | 技能 | 形态 | 说明 |
 |---|---|---|
-| `docchain-filename-search` | SKILL.md + Node.js 脚本 | 在指定主题内按文件名关键词查找文档（工具 `docchain_filename_search`） |
-| `docchain-doc-search` | SKILL.md + Node.js 脚本 | 按 doc_id 或文档名称关键字定位文档、列出详情，并可读取指定文档正文（分段续读；工具 `docchain_doc_search`） |
-| `docchain-content-search` | SKILL.md + Node.js 脚本 | 在文档内容中搜索关键词，返回行号和内容，支持"或/且"（工具 `docchain_content_search`） |
-| `docchain-meta-search` | SKILL.md + Node.js 脚本 | 按自定义元数据字段查询文档（字符串/数值/时间，精确与范围；工具 `docchain_meta_search`） |
-| `docchain-topic-info` | SKILL.md + Node.js 脚本 | 查询 docchain 主题列表，支持分页与名称/ID 关键字过滤（工具 `docchain_topic_info`） |
-| `docchain-upload` | SKILL.md + Node.js 脚本 | 把本地文件或整个文件夹批量上传到指定 docchain 主题（工具 `docchain_upload`） |
-| `docchain-similar-docs` | SKILL.md | 文档查重：在指定范围内找出互为重复的文档组，输出分组名单（工具 `docchain_similar_docs`） |
-| `doc2markdown` | SKILL.md + Node.js 脚本 | 把 docx/doc/pdf/pptx/xlsx/图片等常见格式解析为 Markdown（工具 `doc2markdown`） |
-| `docchain-image-search` | SKILL.md + Node.js 脚本 | 图搜图：给一张图，找库里相似的图片（工具 `docchain_image_search`） |
-| `docchain-image-describe` | SKILL.md + Node.js 脚本 | 文档图片转文字：逐张图片生成中文描述（流程图/架构图改出 PlantUML 草图）并写成旁路描述 md，主 md 不动（工具 `docchain_image_describe`） |
 | `deep-research-advanced` | 仅 SKILL.md | 主控式多子智能体深度研究工作流（纯指令，无脚本、无工具） |
-| `docchain-kg` | 仅 SKILL.md | DocChain 知识图谱：查本体/执行 Cypher/写操作，全部走 DocChain API（工具 `docchain_kg_*`） |
+| `docchain-kg` | 仅 SKILL.md | DocChain 知识图谱的**纪律与常识**：禁止后端自动抽取接口、`docchain_kg_cypher` 只读、写操作先确认、图谱标签结构。具体参数以 6 个 `docchain_kg_*` 工具的 schema 为准 |
+| `docchain-sensitive-scan` | 仅 SKILL.md | 敏感词扫描的定级口径与注意事项（工具 `docchain_sensitive_scan`；开发中） |
 
 ## 安装
 
@@ -156,6 +152,7 @@ Key 解析顺序：凭据存储（启动环境 > 存储文件）> `docchain_api_
 Bundle 插入一个 Host 插件（`dsh-docchain`），激活时在 `ctx.skills` 上注册技能提供者，服务本包 `<skills>/<name>/SKILL.md` 下的每个技能目录：
 
 - 目录条目来自各 SKILL.md 的 frontmatter（`name`、`description`）；每次加载都重新读文件。
+- 目录下**没有 `SKILL.md` 的子目录会被跳过**（日志里不报错，当作普通资源目录），这正是归档机制的依据：`SKILL.md.redundant` 不匹配文件名，能力由同名工具承担，`scripts/` 仍被工具 `require`。
 - 提供者 rank 为 **450**：项目根（`.dsh/skills` = 100、项目 `.agents/skills` = 200）、runtime 注册（250）与 `customSkillDirs`（300）优先级更高，`~/.dsh/skills`（400）同样优先；本 Bundle 高于 `~/.agents/skills`（500）与 bundled 根（600）。也就是说：`~/.agents/skills` 里的同名旧副本会被本 Bundle 覆盖；确认无误后可删除旧副本，只保留单一来源。
 - 配置页依赖两个可选服务：宿主在 Web 服务器上注册 `GET /plugin/dsh-docchain/topics`（浏览器拿不到 API Key，由宿主代当前环境查询），以及一段描述「当前环境 + 已选主题」的 prompt section。缺少这两个服务的部署仍然拥有技能提供者与投影文件。
 - 这两者都不缓存业务状态：每次调用都读实时行配置，所以切换环境或主题后，脚本与下一步模型都能立刻看到，无需重启。
@@ -452,6 +449,58 @@ HTML 写失败时降级为 Markdown。超过 40 组时 payload 精简（`payload
 3. 海明距离 0 只说明指纹相同，**不代表正文逐字相同**；
 4. `dup_confidence` 是**标记不是判定**——它区分"很可能重复"和"很可能不重复"，
    不能替代人工核验。同一份文件另存了 4 个版本，元数据分不出来，只能标 `verify`。
+
+### docchain-sensitive-scan（敏感词扫描）
+
+在给定范围内找出**哪些文档里出现了哪些敏感词**，输出「文档 × 命中词」清单。
+
+和查重是同一套范围语义，不同的扫描对象：查重扫**文档之间**（谁和谁重复，用于删多余副本），
+本工具扫**文档内部**（哪篇里有什么词，用于处置内容）。
+
+**范围**：不传参数 = 全库扫描；传 `topic_ids` 只扫这些主题；传 `doc_id` 只扫这篇。
+
+**词条来源**：**插件内置**（`lib/data/sensitive-words.js`）。工具运行时不读平台规则库、
+不调任何规则接口——不依赖网络，同一份插件在哪台机器上跑结果都一样。
+
+词表提炼自运营维护的《敏感信息规则库》与《新增规则库》，分成两级：
+
+- **计分类**：看到就知道要处理的词（客户名单、源代码、渠道返点表、涉黄短视频…）
+- **语义线索**：密级标注（绝密/机密/内部资料）、财经术语（下注/盘口/外围）、
+  日常用品与运动项目（浴盐/冰壶/溜冰）、文化词（萝莉/正太）——**只列出来交人判断，
+  不参与定级**。这类词原先在表里，会把带保密标识的公文模板全判成高风险。
+
+要临时加词用配置项 `docchain_sensitive_extra_words`，写成 `企业涉密:渠道返点表`；
+不写类别按语义线索处理。
+
+**风险等级不累加分数**，由该篇**命中的最重类别**决定：
+
+| 等级 | 触发类别 |
+|---|---|
+| 高 | 企业涉密 / 政治敏感 / 暴恐违禁 / 真实身份证 · 银行卡 |
+| 中 | 手机号 · 邮箱 / 色情低俗 / 赌博 / 毒品 / 脚本注入 |
+| 低 | 仅广告垃圾类命中 |
+
+每篇同时给出可读理由（`因命中『客*单』8 处、『真实身份证』3 处`），不要求读权重表。
+
+> 旧脚本口径是 `总分 = Σ 类别分 × 命中次数`，实测 15 篇文档平均 **1426.9 分**、12 篇判 High——
+> 分数随文档长度线性放大，「禁止传销条例节选」因传销属广告类只值 15 分被判 Low、
+> 「反恐怖主义法」因暴力类值 60 分被判 High，两者其实同属法规引用。本工具不再给总分。
+
+**个人信息只认真实号码**：身份证（含校验位）、银行卡（过 Luhn）、手机号、邮箱、护照、车牌。
+文中只写「手机号」三个字不算命中——任何流程表格都写着"请填写手机号"。
+
+**命中一律脱敏**：词显示为 `客*单`，号码显示为 `1101**********1234`。
+`with_context: true` 时给命中处前后各 12 字的脱敏骨架，报告与回复都不出现明文敏感词。
+
+**疑似法规引用**：命中词前后 40 字含《……法》《……条例》或「第 N 条」时标 `law_citation`——
+**只标记不压制**，法条节选文档仍计入命中，是否算误报由人判断。
+
+**状态要看清**：`complete` 才能说"没有命中"；`partial` 只能说"已检测部分"；`failed` 表示无法判断。
+`failed_docs`（读取失败）、`unparsed_docs`（无可读正文）、`image_docs`（含图片但**未做 OCR**）
+都是「没查到 ≠ 没问题」，不能算进低风险。
+
+**报告**：HTML，分「按文档 / 按敏感词 / 语义线索 / 未完成检测与图片盲区」四区，
+文件名带扫描范围，不同范围不互相覆盖。
 
 ### deep-research-advanced（高级深度研究）
 

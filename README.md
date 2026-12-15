@@ -17,6 +17,7 @@ Apart from `deep-research-advanced` (a pure instruction workflow with no script)
 | `docchain_meta_search` | Filter documents by custom metadata fields (string/number/time, AND / OR groups) |
 | `docchain_upload` | Upload a file, or a folder's top-level files, to a topic |
 | `docchain_similar_docs` | Document dedup: find mutually duplicate document groups within a scope (full library by default) |
+| `docchain_sensitive_scan` | Sensitive-word scan: find which documents contain which sensitive words (full library by default); the word list is built into the plugin (no platform rule-library topic is read) |
 | `docchain_image_search` | Image-to-image search with a local picture |
 | `docchain_image_describe` | Turn a document's images into text: describe each image and save a sidecar description markdown |
 | `doc2markdown` | Convert docx/doc/pdf/pptx/xlsx/images and more to Markdown |
@@ -27,20 +28,15 @@ Apart from `deep-research-advanced` (a pure instruction workflow with no script)
 | `docchain_kg_delete_node` | Delete a node (and its relationships), via the DocChain API |
 | `docchain_kg_delete_relation` | Delete a relationship, via the DocChain API |
 
+**What is still a skill**: the search/upload/convert/dedup capabilities above ship as native tools, so the model already sees them; a second SKILL.md only restates the same parameter list. Their `SKILL.md` files are therefore renamed to `SKILL.md.redundant` and archived — the scanner treats such a directory as a plain resource directory and skips it. **`scripts/` is untouched**: the tools `require` those very scripts in-process, so both paths share one implementation.
+
+Only three remain registered as skills (each carries instructions a tool schema cannot express):
+
 | Skill | Kind | Description |
 |---|---|---|
-| `docchain-filename-search` | SKILL.md + Node.js script | Find documents whose filename matches keywords, within the given topics (tool: `docchain_filename_search`) |
-| `docchain-doc-search` | SKILL.md + Node.js script | Locate documents by doc_id or document-name keyword, show their details, and optionally read a document's content (paged, resumable; tool: `docchain_doc_search`) |
-| `docchain-content-search` | SKILL.md + Node.js script | Search document content by keyword; returns line numbers and content; `or`/`and` operators (tool: `docchain_content_search`) |
-| `docchain-meta-search` | SKILL.md + Node.js script | Query documents by custom metadata fields (string/number/time, exact and range; tool: `docchain_meta_search`) |
-| `docchain-topic-info` | SKILL.md + Node.js script | List docchain topics with pagination and a name-or-id keyword filter (tool: `docchain_topic_info`) |
-| `docchain-upload` | SKILL.md + Node.js script | Upload a local file or a whole folder to a given docchain topic in bulk (tool: `docchain_upload`) |
-| `docchain-similar-docs` | SKILL.md | Document dedup: find mutually duplicate document groups within a scope (tool: `docchain_similar_docs`) |
-| `doc2markdown` | SKILL.md + Node.js script | Convert docx/doc/pdf/pptx/xlsx/images and many more formats to Markdown via the docchain parsing service (tool: `doc2markdown`) |
-| `docchain-image-search` | SKILL.md + Node.js script | Find similar images by example (tool: `docchain_image_search`) |
-| `docchain-image-describe` | SKILL.md + Node.js script | Turn a document's images into text: describe each image (flowcharts come out as a `plantuml` sketch) and save a sidecar description markdown, leaving the main md untouched (tool: `docchain_image_describe`) |
 | `deep-research-advanced` | SKILL.md only | Orchestrator-style multi-subagent deep research workflow (pure instructions, no scripts, no tool) |
-| `docchain-kg` | SKILL.md only | DocChain knowledge graph: ontology/Cypher/writes all via the DocChain API (tools: `docchain_kg_*`) |
+| `docchain-kg` | SKILL.md only | DocChain knowledge-graph **rules and conventions**: the automated-extraction endpoint is banned, `docchain_kg_cypher` is read-only, writes are confirmed with the user first, plus the graph's label layout. Parameter details live in the six `docchain_kg_*` tool schemas |
+| `docchain-sensitive-scan` | SKILL.md only | Sensitive-word scan grading rules and caveats (tool: `docchain_sensitive_scan`; under development) |
 
 ## Installation
 
@@ -173,6 +169,7 @@ Every script-backed capability is registered as a DSH tool, so the model calls i
 | `docchain_meta_search` | `conditions` as `[{field, op, value}]` (AND), `or_groups` (OR inside, AND across); `list_fields: true` lists fields |
 | `docchain_upload` | `path` + `topic_id` required; `mode` is `file` or `folder` (top level only) |
 | `docchain_similar_docs` | All parameters optional. **Only `topic_ids` narrows the scope**; omit it for a full-library scan (55k docs, ~8–9 min). `doc_ids` does not change the scope — groups containing them are pinned to the top. Invalid IDs raise an error instead of silently widening the scan |
+| `docchain_sensitive_scan` | All parameters optional. No arguments = full-library scan; `topic_ids` narrows to topics; `doc_ids` scans only those documents. `categories` filters by category (English code or Chinese name). `with_context: true` adds a masked snippet around each hit. `max_hits_per_doc` caps per-document detail (default 50) |
 | `docchain_image_search` | `image` required; omitted `topic_ids` falls back to the page's selected topics; `all` scans everything |
 | `docchain_image_describe` | `doc_ids` processes directly; `keyword` alone returns **candidates only**; `read` returns an already-generated description md; `list_models` lists usable vision models; batches of >1 need `confirm` |
 | `doc2markdown` | `file_path` required; `action` is `convert` or `check`; `md_only` exports a single md |
@@ -414,6 +411,45 @@ Grouping is **independent of topics** — two documents in different topics are 
 1. About one third of documents have no simhash fingerprint (18,736 of 55,703 measured) and cannot be compared; they are listed separately in the report.
 2. Only documents whose fingerprints are close are found; paraphrases, translations and synonyms are not recognised.
 3. `dup_confidence` is a **flag, not a verdict** — it separates "very likely a duplicate" from "very likely not", and cannot replace human review. Metadata cannot tell four re-saves of one file apart, so those are reported as `verify`.
+
+### docchain-sensitive-scan — sensitive-word scan
+
+Finds **which documents contain which sensitive words** within a scope, and returns a document-by-document and word-by-word view.
+
+Same scope semantics as dedup, a different object of inspection: dedup scans **between** documents (who duplicates whom, for deleting extra copies); this scans **inside** documents (what word is on which page, for acting on the content).
+
+**Scope**: no arguments = full library; `topic_ids` narrows to those topics; `doc_id` scans that one document.
+
+**Where the words come from**: **built into the plugin** (`lib/data/sensitive-words.js`). The tool never reads a rule topic off the platform and makes no rule-related requests, so the same plugin build produces the same verdict on any machine with no network dependency.
+
+The list was distilled from the operator-maintained 《敏感信息规则库》 and 《新增规则库》, split into two tiers:
+
+- **scoring** — words where seeing one means "deal with this" (客户名单, 源代码, 渠道返点表, 涉黄短视频 …);
+- **semantic leads** — classification markings (绝密/机密/内部资料), finance jargon (下注/盘口/外围), everyday items and sports (浴盐/冰壶/溜冰), subculture words (萝莉/正太). These are **listed for a human to judge and never move the risk level**.
+
+Operators add words via the `docchain_sensitive_extra_words` config (`企业涉密:渠道返点表`); an entry without a category becomes a semantic lead.
+
+**Risk level is not a weighted sum** — it is the **heaviest category hit**:
+
+| Level | Triggered by |
+|---|---|
+| High | corporate secrets / political / violence / real ID-card or bank-card numbers |
+| Medium | phone or email / adult content / gambling / drugs / script injection |
+| Low | advertising spam only |
+
+Each document also carries a readable reason (`因命中『客*单』8 处、『真实身份证』3 处`), so no one has to read a weight table.
+
+> The old pipeline scored `total = Σ category score × hit count`; across 15 documents it averaged **1426.9** and judged 12 of them High. The score grows linearly with document length, so a excerpt of the Anti-Money-Laundering-style regulations scored Low (15 points, advertising category) while the Anti-Terrorism Law excerpt scored High (60 points, violence category) — both are equally quotations. This tool reports no total score.
+
+**Personal information means real numbers only**: ID card (checksum verified), bank card (Luhn), phone, email, passport, licence plate. A document that merely writes “phone number” does not count — every process form contains that phrase.
+
+**Every hit is masked** — words render as `客*单`, numbers as `1101**********1234`. `with_context: true` adds a masked snippet of 12 characters either side; neither the report nor the reply contains plaintext sensitive words.
+
+**Suspected legal citation**: when the 40 characters around a hit contain a statute name or an article number, the hit is flagged `law_citation` — **flagged, not suppressed**; regulation excerpts are still counted and a human decides whether it is a false positive.
+
+**Read the status**: only `complete` supports “no hits”; `partial` means “within what was scanned”; `failed` means the scan could not conclude. `failed_docs`, `unparsed_docs` and `image_docs` (images present, **no OCR**) all mean “not found ≠ not there” and must never be counted as low risk.
+
+**Report**: an HTML file in four zones (by document / by word / semantic leads / not-checked and image blind spots), named after the scope so different scans never overwrite each other.
 
 ### deep-research-advanced — multi-subagent deep research
 

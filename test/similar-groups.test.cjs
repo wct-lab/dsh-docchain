@@ -369,7 +369,10 @@ test('buildGroupListHtml：分区标题的先后顺序正确', () => {
 
 test('buildGroupListHtml：没有图片组时不出现图片分区', () => {
   const html = mod.buildGroupListHtml(samplePayload());
-  assert.ok(!html.includes('图片/扫描件'), '没有图片组就不该有这个分区');
+  // 只看渲染出来的内容（正文），不看 <style> 里的 CSS 注释：
+  // 样式表里那句 `/* 分区标题：文档重复/ 图片/扫描件*/` 是注释，不是用户能看到的文字。
+  const body = html.replace(/<style[\s\S]*?<\/style>/gi, '');
+  assert.ok(!body.includes('图片/扫描件'), '没有图片组就不该有这个分区');
 });
 
 // ---------------------------------------------------------------- simhash 基础

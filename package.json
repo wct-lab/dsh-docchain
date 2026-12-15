@@ -1,9 +1,9 @@
 {
   "name": "dsh-docchain",
-  "version": "1.13.0",
+  "version": "1.14.0",
   "private": true,
   "type": "module",
-  "description": "DSH knowledge base and document conversion plugin: filename/content/metadata search, locate-by-doc_id/name with content reading, topic listing, bulk document upload, document-to-Markdown conversion, image-similarity search, document dedup that lists duplicate groups across five zones (duplicate documents, image/scanned files, near-identical but byte-different, exact duplicates, not-yet-parsed) from a whole-library or topic-scoped scan, per-document image descriptions written to a sidecar markdown, a deep-research workflow, and a knowledge-graph (Neo4j) layer — ontology inspection, read-only Cypher, and node/relation writes all go through the DocChain API (no Neo4j password needed). Every script-backed capability also ships as a native tool executed in-process; the configuration page keeps switchable docchain environments with per-environment topic selection",
+  "description": "DSH knowledge base and document conversion plugin: filename/content/metadata search, locate-by-doc_id/name with content reading, topic listing, bulk document upload, document-to-Markdown conversion, image-similarity search, 敏感词扫描 (docchain_sensitive_scan): finds which documents contain which sensitive words, scoped by topic or document (full library by default), with the word list read from the platform rule-library topic so operators add words without a code change; each document is graded by the heaviest category it hit (not a weighted sum) with a readable reason, and every hit is masked in both payload and report. document dedup that lists duplicate groups across five zones (duplicate documents, image/scanned files, near-identical but byte-different, exact duplicates, not-yet-parsed) from a whole-library or topic-scoped scan, per-document image descriptions written to a sidecar markdown, a deep-research workflow, and a knowledge-graph (Neo4j) layer — ontology inspection, read-only Cypher, and node/relation writes all go through the DocChain API (no Neo4j password needed). Every script-backed capability also ships as a native tool executed in-process; the configuration page keeps switchable docchain environments with per-environment topic selection",
   "icon": "assets/icon.png",
   "license": "MIT",
   "scripts": {
@@ -29,7 +29,7 @@
     "bundle": {
       "patch": "./cordis.patch.yml",
       "title": "DocChain 文档与知识图谱",
-      "description": "DocChain 文档检索/上传/转换/图片描述/查重与深度研究，以及知识图谱：查本体结构、执行 Cypher、写操作，全部走 DocChain API（无需 Neo4j 密码）。查重默认扫描全库或指定主题，按五个区列出重复文档组与名单。"
+      "description": "DocChain 文档检索/上传/转换/图片描述/查重与深度研究，以及知识图谱：查本体结构、执行 Cypher、写操作，全部走 DocChain API（无需 Neo4j 密码）。查重默认扫描全库或指定主题，按五个区列出重复文档组与名单。敏感词扫描：找出哪些文档里出现了哪些敏感词，词条为插件内置（不读平台规则库），按命中的最重类别定级。"
     },
     "client": {
       "inject": [
