@@ -238,18 +238,37 @@ test('阈值常量有明确的默认值', () => {
   assert.strictEqual(mod.SERIAL_CHAIN_RATIO, 0.8);
 });
 
-test('候选顺序按实测横评排列：doubao 两个在前，g-gpt-5.6-sol 置底', () => {
+test('候选顺序：横评冠军在首位，且没有一个已下线模型', () => {
   // 顺序来自一次真实横评（5 模型 × 6 张真实组织架构图 × 每张 2 次，
   // 判分标准是"根的直接下级数量对不对"）：
   //   doubao-seed-2.0-pro / g-doubao-seed-2.1-pro   6/6 全对
   //   qwen3-vl-plus                                两排平级图 0 分（根下级 6/31）
   //   glm-5v-turbo                                 会把简单扇出整张误判成描述
   //   g-gpt-5.6-sol                                未测，按要求置底
+  //
+  // 但 2026-12 实测发现上面除 g-doubao-seed-2.1-pro 外**全部已下线**
+  // （网关返回 model_sunset 404），原兜底 g-deepseek-v4-flash 同样下线。
+  // 所以清单按网关现状刷新过：横评冠军的继任者 g-doubao-seed-2.1-pro 提到首位，
+  // 其余换成当前确认在线的模型。网关模型池会变，这条测试守的是
+  // 「冠军在首位」与「不残留已知下线模型」两件事，不是钉死某几个名字。
   assert.deepStrictEqual(mod.DEFAULT_VISION_CANDIDATES, [
-    'doubao-seed-2.0-pro',
     'g-doubao-seed-2.1-pro',
-    'qwen3-vl-plus',
-    'glm-5v-turbo',
-    'g-gpt-5.6-sol',
+    'g-doubao-seed-2.1-turbo',
+    'g-qwen3.8-max',
+    'g-hy4',
+    'local-qwen3.8-27b',
   ]);
+  const retired = ['doubao-seed-2.0-pro', 'qwen3-vl-plus', 'glm-5v-turbo', 'g-gpt-5.6-sol'];
+  for (const dead of retired) {
+    assert.ok(
+      !mod.DEFAULT_VISION_CANDIDATES.includes(dead),
+      `${dead} 已在网关下线（model_sunset 404），不能留在候选清单里`,
+    );
+  }
+  assert.strictEqual(
+    mod.DEFAULT_VISION_MODEL,
+    mod.DEFAULT_VISION_CANDIDATES[0],
+    '单跑默认模型必须与候选第一位一致',
+  );
+  assert.strictEqual(mod.DEFAULT_VISION_FALLBACK, 'g-deepseek-flash', '原兜底模型也已下线，必须换');
 });

@@ -220,8 +220,8 @@ vision_api_key: 视觉模型网关的 Key（工具路径从凭据库 IWHALE_API_
 
 const DEFAULT_VISION_URL = 'https://lab.iwhalecloud.com/gpt-proxy/v1';
 // 与候选清单第一位保持一致：单跑脚本（不经宿主）时用的就是横评第一名。
-const DEFAULT_VISION_MODEL = 'doubao-seed-2.0-pro';
-const DEFAULT_VISION_FALLBACK = 'g-deepseek-v4-flash';
+const DEFAULT_VISION_MODEL = 'g-doubao-seed-2.1-pro';
+const DEFAULT_VISION_FALLBACK = 'g-deepseek-flash';
 /**
  * 视觉模型候选，按综合能力从高到低。第一个可用的当主模型兜底，
  * 复核模型取其中第一个「可用且与主模型不同」的。
@@ -239,15 +239,21 @@ const DEFAULT_VISION_FALLBACK = 'g-deepseek-v4-flash';
  *
  * 一句话：单层扇出的树，前四个都行；**两排平级的组织架构图只有 doubao 两个稳**。
  *
+ * **清单已按网关现状更新过一次**：2026-12 实测发现原清单 5 个里有 4 个已下线
+ * （`doubao-seed-2.0-pro`、`qwen3-vl-plus`、`glm-5v-turbo`、`g-gpt-5.6-sol` 全部
+ * 返回 `model_sunset` 404，连兜底 `g-deepseek-v4-flash` 也没了）。横评冠军的继任者
+ * `g-doubao-seed-2.1-pro` 在同一次横评里同样是 6/6 全对，因此提到第一位。
+ * 网关模型池会变，再出现 404 时先跑 list_models 核对，不要照着老清单猜。
+ *
  * 与 index.js 的 DEFAULT_VISION_CANDIDATES 保持一致；实际以配置
  * docchain_vision_candidates 为准，这里只是没人配置时的兜底。
  */
 const DEFAULT_VISION_CANDIDATES = [
-    'doubao-seed-2.0-pro',
     'g-doubao-seed-2.1-pro',
-    'qwen3-vl-plus',
-    'glm-5v-turbo',
-    'g-gpt-5.6-sol',
+    'g-doubao-seed-2.1-turbo',
+    'g-qwen3.8-max',
+    'g-hy4',
+    'local-qwen3.8-27b',
 ];
 
 /** 去掉空串与重复项，保持原顺序；全空时回落到默认候选。 */
@@ -3039,6 +3045,8 @@ module.exports = {
     MAX_CONCURRENCY,
     PREFERRED_VISION_MODELS: DEFAULT_VISION_CANDIDATES,
     DEFAULT_VISION_CANDIDATES,
+    DEFAULT_VISION_MODEL,
+    DEFAULT_VISION_FALLBACK,
     normalizeCandidates,
     resolveVisionConfig,
 };

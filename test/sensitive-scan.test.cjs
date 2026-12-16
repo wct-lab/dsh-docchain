@@ -167,10 +167,23 @@ function matcherOf(pairs) {
   };
 }
 
-test('maskWord：两个字及以下不能近似还原原文', () => {
-  assert.strictEqual(mod.maskWord('机密'), '机*');
-  assert.strictEqual(mod.maskWord('客户名单'), '客**单');
-  assert.ok(!mod.maskWord('机密').includes('密'));
+test('maskWord：词条按原文显示（掩码挡住了用户判断命中了什么）', () => {
+  // 实测反馈：`数****单` 到底是「数据接口清单」还是「数据库连接串」？
+  // 用户看到掩码词无法判断要不要处理，所以词条改为明文。
+  // 号码不在此列——号码仍走 maskNumber，见下一条测试。
+  assert.strictEqual(mod.maskWord('机密'), '机密');
+  assert.strictEqual(mod.maskWord('客户名单'), '客户名单');
+  assert.strictEqual(mod.maskWord('数据接口清单'), '数据接口清单');
+});
+
+test('maskNumber：号码必须继续掩码，不能因为词条明文就一起放开', () => {
+  // 词条是通用业务名词，知道命中了哪个词不泄露隐私；
+  // 号码是他人真实个人信息，报告可能被转发，一旦明文就是数据泄露。
+  const id = mod.maskNumber('110101199001011234');
+  assert.ok(id.startsWith('1101') && id.endsWith('1234'), '保留结构性首尾便于核对');
+  assert.ok(!id.includes('19900101'), '出生日期段必须打码');
+  const bank = mod.maskNumber('6222021234567890');
+  assert.ok(!bank.includes('1234567890'), '银行卡中间段必须打码');
 });
 
 test('maskNumber：只保留结构性首尾', () => {
@@ -192,8 +205,30 @@ test('matchText：命中词、计数与上下文', () => {
   const spots = hits.filter((h) => h.kind === 'word' && h.word === '客户名单');
   assert.strictEqual(spots.length, 2);
   assert.ok(spots[0].context_tail.length > 0, '上下文应带上后面的字');
-  assert.ok(!spots[0].context_tail.includes('源代码'), '相邻敏感词必须被掩码');
-  assert.ok(spots[0].context_tail.includes('源*码'), '相邻敏感词要以掩码形式出现');
+  // 词条明文后，相邻敏感词在上下文里也是原文——这是有意的：用户要看清楚语境。
+  assert.ok(spots[0].context_tail.includes('源代码'), '相邻敏感词按原文出现在上下文里');
+});
+
+test('matchText：上下文要够长且对齐句子边界（12 字窗口曾只切出半句）', () => {
+  // 实测反馈：上下文固定 12 字，常常只露出半句（「…按本通知要求，请」），
+  // 用户看不出这句话在讲什么。现在改成 40 字并尽量对齐句读。
+  const long = `${'前置说明文字。'.repeat(5)}本通知涉及客户名单，请各部门自查后上报。${'后续补充文字。'.repeat(5)}`;
+  const hits = mod.matchText(long, matcherOf([['客户名单', 'SECRET']]), { piiEnabled: false });
+  const spot = hits.find((h) => h.kind === 'word');
+  assert.ok(spot, '必须命中');
+
+  const head = spot.context_head || '';
+  const tail = spot.context_tail || '';
+  const total = head.length + tail.length;
+  assert.ok(total > 24, `上下文应超过旧版 24 字上限，实际 ${total} 字`);
+
+  // 对齐句子边界：头部从某个句子的开头切入（不会从半个词中间切），
+  // 尾部收在一个句号上（不会停在半句）。
+  // 注意头部本来就以「命中词所在句子的前半句」结尾，不以句号结尾是正常的。
+  assert.ok(head.startsWith('前置说明文字。'), `头部应从句子开头切入，实际「${head.slice(0, 8)}」`);
+  assert.ok(head.includes('本通知涉及'), '头部要带出命中词所在句的前半句');
+  assert.ok(tail.endsWith('。'), `尾部应对齐到句读，实际结尾「${tail.slice(-4)}」`);
+  assert.ok(tail.includes('请各部门自查'), '上下文要包含完整的分句');
 });
 
 test('matchText：长词优先，短词落在长词内部不重复计数', () => {
@@ -212,7 +247,10 @@ test('matchText：全角与大小写归一后仍能命中', () => {
   assert.strictEqual(hits.filter((h) => h.kind === 'word_summary').length, 1);
 });
 
-test('matchText：上下文里的其它敏感词也必须掩码（实测泄漏过的脱敏漏洞）', () => {
+test('matchText：上下文里的其它敏感词按原文显示（词条不再打码）', () => {
+  // 口径变更（用户决定）：词条一律明文，掩码只用于真实号码。
+  // 早先这里断言的是「相邻敏感词必须被掩码」，那是旧规则，已随词条明文一并反转。
+  // 保留这条测试是因为它守着**上下文取窗口是否正确**——两个词的上下文要各看各的。
   const entries = [
     { word: '数据接口清单', category: 'SECRET', source: 't', needle: '数据接口清单' },
     { word: '算法参数表', category: 'SECRET', source: 't', needle: '算法参数表' },
@@ -220,10 +258,14 @@ test('matchText：上下文里的其它敏感词也必须掩码（实测泄漏�
   const hits = mod.matchText('，另附「算法参数表」与「数据接口清单」。', { ignoreCase: true, entries }, { piiEnabled: false });
   const spots = hits.filter((h) => h.kind === 'word');
   assert.strictEqual(spots.length, 2);
+  const joined = spots.map((s) => `${s.context_head}[${s.word}]${s.context_tail}`).join('\n');
+  assert.ok(joined.includes('算法参数表'), '相邻词按原文出现');
+  assert.ok(joined.includes('数据接口清单'), '相邻词按原文出现');
+  // 每个词的上下文里都能看到另一个词（说明窗口确实取到了邻居，不是各自孤立）
   for (const spot of spots) {
     const windowText = `${spot.context_head}${spot.context_tail}`;
-    assert.ok(!windowText.includes('算法参数表'), '上下文不得泄漏明文敏感词');
-    assert.ok(!windowText.includes('数据接口清单'), '上下文不得泄漏明文敏感词');
+    const other = spot.word === '算法参数表' ? '数据接口清单' : '算法参数表';
+    assert.ok(windowText.includes(other), `${spot.word} 的上下文应包含相邻的 ${other}`);
   }
 });
 
@@ -322,7 +364,7 @@ test('gradeDocument：只有手机号判中', () => {
 
 // ---------------------------------------------------------------- 报告
 
-test('renderReportHtml：不出现明文命中词，等级理由可见', () => {
+test('renderReportHtml：命中词按原文显示，号码仍掩码，等级理由可见', () => {
   const payload = {
     ok: true,
     status: 'complete',
@@ -339,14 +381,17 @@ test('renderReportHtml：不出现明文命中词，等级理由可见', () => {
       topic_name: '安全检测示例库',
       risk_level: 'high',
       risk_label: '高风险',
-      reason: '因命中 『客**单』1 处',
+      reason: '因命中 『客户名单』1 处、『1101**********0011』1 处',
       total_hits: 1,
       word_count: 1,
       by_category: { SECRET: 1 },
-      words: [{ word: '客户名单', masked: '客**单', category: 'SECRET', count: 1 }],
+      words: [
+        { word: '客户名单', masked: '客户名单', category: 'SECRET', count: 1 },
+        { word: '身份证', masked: '1101**********0011', category: 'PII', pii_type: '身份证', count: 1 },
+      ],
       has_image: false,
     }],
-    by_word: [{ word: '客户名单', masked: '客**单', category: 'SECRET', total_hits: 1, doc_count: 1, docs: [{ doc_id: 140334, doc_name: '企业涉密测试.xlsx', count: 1 }] }],
+    by_word: [{ word: '客户名单', masked: '客户名单', category: 'SECRET', total_hits: 1, doc_count: 1, docs: [{ doc_id: 140334, doc_name: '企业涉密测试.xlsx', count: 1 }] }],
     semantic_review: [],
     failed_docs: [],
     unparsed_docs: [],
@@ -355,8 +400,11 @@ test('renderReportHtml：不出现明文命中词，等级理由可见', () => {
     notes: [],
   };
   const html = mod.renderReportHtml(payload);
-  assert.ok(html.includes('客**单'), '掩码词应出现');
-  assert.ok(!html.includes('客户名单'), '报告不能出现明文敏感词');
+  // 口径：词条明文、号码掩码。
+  assert.ok(html.includes('客户名单'), '命中词必须原文显示，否则用户无法判断命中了什么');
+  assert.ok(!html.includes('客**单'), '不应再出现旧的词条掩码形式');
+  assert.ok(html.includes('1101**********0011'), '号码必须掩码');
+  assert.ok(!html.includes('1101011990'), '号码原文不得出现在报告里');
   assert.ok(html.includes('高风险'));
   assert.ok(html.includes('因命中'));
   const opens = (html.match(/<details/g) || []).length;
@@ -385,6 +433,177 @@ test('renderReportHtml：图片盲区必须提示，不能宣称「未发现敏�
   const html = mod.renderReportHtml(payload);
   assert.ok(html.includes('图片'));
   assert.ok(html.includes('OCR'));
+});
+
+test('renderReportHtml：命中位置在表格行内（敏感词|类别|命中位置|次数），不是表后全局列表', () => {
+  // 实测反馈：命中位置原先是整张表后面的一个全局列表，看到「第 N 段」却不知道
+  // 是哪一行词的，想核对某个词得自己在几十条上下文里翻。现在按词归到行内。
+  const payload = {
+    ok: true,
+    status: 'complete',
+    scope: { mode: 'doc', doc_ids: [1], total_docs: 1, scanned_docs: 1 },
+    rule_set: { status: 'builtin', source: 'builtin', word_count: 283 },
+    grade_counts: { high: 1, medium: 0, low: 0, none: 0 },
+    total_hit_docs: 1,
+    total_docs: 1,
+    by_doc: [{
+      doc_id: 1, doc_name: 'a.xlsx', topic_id: 1, topic_name: 't',
+      risk_level: 'high', risk_label: '高风险', reason: 'r',
+      total_hits: 2, word_count: 2, has_image: false,
+      words: [
+        { word: '客户名单', masked: '客**单', category: 'SECRET', count: 1 },
+        { word: '内部参考', masked: '内**考', category: 'SEMANTIC', count: 1 },
+      ],
+      spots: [
+        { word: '客户名单', masked: '客**单', chunk_index: 0, context_head: '前文甲', context_tail: '后文甲' },
+        { word: '内部参考', masked: '内**考', chunk_index: 1, context_head: '前文乙', context_tail: '后文乙' },
+      ],
+    }],
+    by_word: [],
+    semantic_review: [],
+    failed_docs: [],
+    unparsed_docs: [],
+    image_docs: [],
+    warnings: [],
+    notes: [],
+  };
+  const html = mod.renderReportHtml(payload);
+
+  // ① 表头顺序：命中位置夹在类别与次数之间。
+  // 断言按「去掉属性后的列名序列」比对：列名之间加了 col-* 类做列宽控制，
+  // 直接比整串 <th> 会因属性变化而假失败（这里守的是**列序**，不是标签写法）。
+  // 注意：报告顶部还有「扫描范围」等信息表，不能按全局索引取，要按表定位。
+  const firstTable = [...html.matchAll(/<table class="ovtable">([\s\S]*?)<\/table>/g)]
+    .map((m) => [...m[1].matchAll(/<th[^>]*>([^<]+)<\/th>/g)].map((x) => x[1]))
+    .find((cols) => cols.includes('命中位置'));
+  assert.ok(firstTable, '必须能找到带「命中位置」的文档表');
+  assert.deepStrictEqual(firstTable, ['敏感词', '类别', '命中位置', '次数'], '文档表列序必须是 敏感词|类别|命中位置|次数');
+
+  // ② 每行只带自己那处上下文，不会串到别的词上。
+  // 按 <tr> 切出行再单独判，不能靠 indexOf+固定长度切片——那样会跨到下一行。
+  const rows = html.split('<tr>').filter((r) => r.includes('class="masked"'));
+  const rowA = rows.find((r) => r.includes('客**单'));
+  const rowB = rows.find((r) => r.includes('内**考'));
+  assert.ok(rowA && rowB, '两行都应渲染出来');
+  assert.ok(rowA.includes('前文甲') && rowA.includes('后文甲'), '「客**单」这一行要显示它自己的上下文');
+  assert.ok(!rowA.includes('前文乙'), '「客**单」这一行不能显示别的词的上下文');
+  assert.ok(rowB.includes('前文乙') && rowB.includes('后文乙'), '「内**考」这一行要显示它自己的上下文');
+  assert.ok(!rowB.includes('前文甲'), '「内**考」这一行不能显示别的词的上下文');
+
+  // ③ 不再有表后面的全局上下文块
+  assert.ok(!html.includes('class="ctx"'), '全局命中位置列表必须移除');
+});
+
+test('renderReportHtml：按敏感词 / 语义线索两张表，计数列排在主要文档之后', () => {
+  // 实测反馈：「出现文档数」「命中总数」原在「主要文档」前面，
+  // 两个窄数字列挡住视线，文档名又长短不一。改成文档名居中吃弹性、
+  // 两个计数列固定窄宽收在最后一列。
+  const payload = {
+    ok: true,
+    status: 'complete',
+    scope: { mode: 'doc', doc_ids: [1], total_docs: 1, scanned_docs: 1 },
+    rule_set: { status: 'builtin', source: 'builtin', word_count: 283 },
+    grade_counts: { high: 1, medium: 0, low: 0, none: 0 },
+    total_hit_docs: 1,
+    total_docs: 1,
+    by_doc: [{
+      doc_id: 1, doc_name: 'a.xlsx', topic_id: 1, topic_name: 't',
+      risk_level: 'high', risk_label: '高风险', reason: 'r',
+      total_hits: 1, word_count: 1, has_image: false,
+      words: [{ word: '客户名单', masked: '客户名单', category: 'SECRET', count: 1 }],
+    }],
+    by_word: [{
+      word: '客户名单', masked: '客户名单', category: 'SECRET', doc_count: 2, total_hits: 5,
+      docs: [{ doc_id: 1, doc_name: 'a.xlsx', count: 3 }],
+    }],
+    semantic_review: [{
+      word: '内部参考', masked: '内部参考', doc_count: 1, total_hits: 2,
+      docs: [{ doc_id: 1, doc_name: 'a.xlsx', count: 2 }],
+    }],
+    failed_docs: [],
+    unparsed_docs: [],
+    image_docs: [],
+    warnings: [],
+    notes: [],
+  };
+  const html = mod.renderReportHtml(payload);
+  // 报告顶部还有「扫描范围」「风险分布」等信息表，不能按全局索引切；按表取列名。
+  const tables = [...html.matchAll(/<table class="ovtable">([\s\S]*?)<\/table>/g)]
+    .map((m) => [...m[1].matchAll(/<th[^>]*>([^<]+)<\/th>/g)].map((x) => x[1]));
+
+  const wordTable = tables.find((cols) => cols.includes('主要文档') && cols.includes('敏感词'));
+  assert.deepStrictEqual(
+    wordTable,
+    ['敏感词', '类别', '主要文档', '出现文档数', '命中总数'],
+    '按敏感词表列序必须是 敏感词|类别|主要文档|出现文档数|命中总数',
+  );
+  const semTable = tables.find((cols) => cols.includes('主要文档') && cols.includes('线索词'));
+  assert.deepStrictEqual(
+    semTable,
+    ['线索词', '主要文档', '出现文档数', '命中总数'],
+    '语义线索表列序必须是 线索词|主要文档|出现文档数|命中总数',
+  );
+
+  // 短列必须钉住宽度，否则长内容会把「企业涉密」挤成「企业/涉密」两行
+  assert.ok(html.includes('.col-cat{min-width'), '类别列必须有最小宽度');
+  assert.ok(html.includes('.col-word{min-width'), '词列必须有最小宽度');
+});
+
+test('renderReportHtml：四个区都要能折叠，且默认全部收起', () => {
+  // 实测反馈：原先只有「按文档」能收起，按敏感词 / 语义线索 / 未完成检测三区
+  // 全摊在页面上，一屏全是表格。四个区的折叠口径必须一致。
+  const payload = {
+    ok: true,
+    status: 'complete',
+    scope: { mode: 'doc', doc_ids: [1], total_docs: 1, scanned_docs: 1 },
+    rule_set: { status: 'builtin', source: 'builtin', word_count: 283 },
+    grade_counts: { high: 1, medium: 0, low: 0, none: 0 },
+    total_hit_docs: 1,
+    total_docs: 1,
+    by_doc: [{
+      doc_id: 1, doc_name: 'a.xlsx', topic_id: 1, topic_name: 't',
+      risk_level: 'high', risk_label: '高风险', reason: 'r',
+      total_hits: 1, word_count: 1, has_image: false,
+      words: [{ word: '客户名单', masked: '客**单', category: 'SECRET', count: 1 }],
+    }],
+    by_word: [{
+      word: '客户名单', masked: '客**单', category: 'SECRET', doc_count: 1, total_hits: 1,
+      docs: [{ doc_id: 1, doc_name: 'a.xlsx', count: 1 }],
+    }],
+    semantic_review: [{
+      word: '内部参考', masked: '内**考', doc_count: 1, total_hits: 1,
+      docs: [{ doc_id: 1, doc_name: 'a.xlsx', count: 1 }],
+    }],
+    failed_docs: [{ doc_id: 2, doc_name: 'b.docx', reason: '读取失败' }],
+    unparsed_docs: [],
+    image_docs: [],
+    warnings: [],
+    notes: [],
+  };
+  const html = mod.renderReportHtml(payload);
+
+  // ① 四个区都是可折叠分区
+  const secs = [...html.matchAll(/<details class="secfold" data-sec="([^"]+)"/g)].map((m) => m[1]);
+  assert.deepStrictEqual(secs, ['sec-doc', 'sec-word', 'sec-semantic', 'sec-failed'], '四个区都必须可折叠');
+
+  // ② 一个都不能默认展开
+  assert.strictEqual(
+    (html.match(/<details[^>]*\sopen[\s>]/g) || []).length,
+    0,
+    '所有 details 都必须默认收起（含 open 属性就是默认展开）',
+  );
+
+  // ③ 开合标签必须配对，否则后面的内容会被吞进上一个 details
+  const opens = (html.match(/<details\b/g) || []).length;
+  const closes = (html.match(/<\/details>/g) || []).length;
+  assert.strictEqual(opens, closes, `details 开合不配对：${opens} 开 / ${closes} 闭`);
+
+  // ④ 目录里的每个锚点都能落到一个真实分区上（点了没反应比不给更糟）
+  const tocTargets = [...new Set([...html.matchAll(/href="#(sec-[a-z]+)"/g)].map((m) => m[1]))];
+  assert.ok(tocTargets.length > 0, '目录必须有链接');
+  for (const id of tocTargets) {
+    assert.ok(secs.includes(id), `目录项 #${id} 找不到对应分区`);
+  }
 });
 
 // ---------------------------------------------------------------- 扫描（走假 fetch）
@@ -446,6 +665,150 @@ test('runSensitiveScan：短块也要扫（3 字块可能是全部内容）', as
     ]);
     const scan = await mod.runSensitiveScan(CONFIG, { docIds: [2003] });
     assert.strictEqual(scan.by_doc.length, 1, '短于 15 字的块不能被当成空块丢掉');
+  } finally {
+    global.fetch = original;
+  }
+});
+
+test('runSensitiveScan：不传 with_context 时，报告里也必须有「命中位置」', async () => {
+  // 实测 bug：entry.spots 曾被 `if (withContext)` 包住，导致不传该参数时
+  // 报告的表格只剩 敏感词|类别|次数，「命中位置」整列消失——
+  // 用户无从判断命中是真是假。上下文本来就是无条件算好的，不该被这个开关决定。
+  const original = global.fetch;
+  try {
+    global.fetch = makeFetch([
+      ['/v1/doc/filedetail', { body: { id: 2101, topic_id: 10613, path: '位置.docx' } }],
+      ['/v1/doc/read', {
+        body: { chunks: [{ chunk_id: 0, content: '前面的话客户名单后面的话' }] },
+      }],
+    ]);
+    // 注意：**不传 with_context**
+    const scan = await mod.runSensitiveScan(CONFIG, { docIds: [2101] });
+    const doc = scan.by_doc[0];
+    assert.ok(doc, '必须有命中');
+
+    // 报告是在剔除 spots 之前渲染的，所以报告文件里必须有这一列。
+    // 读落盘的 HTML 来验证——直接渲染返回的 scan 是错的（那里已被剔除）。
+    assert.ok(scan.report && scan.report.path, '应生成报告文件');
+    const html = require('node:fs').readFileSync(scan.report.path, 'utf8');
+    assert.ok(html.includes('<th>命中位置</th>'), '报告表头必须有「命中位置」列');
+    assert.ok(html.includes('前面的话'), '命中位置要带上文内容');
+
+    // 返回值里可以不带明细（控制上下文体积），但必须给出条数
+    assert.strictEqual(doc.spots, undefined, '不传 with_context 时返回值不带 spots 明细');
+    assert.ok(doc.spots_in_report > 0, '但必须告诉调用方报告里有几处位置');
+  } finally {
+    global.fetch = original;
+  }
+});
+
+// ------------------------------------------------- 无命中档位与「无法判定」
+
+test('runSensitiveScan：0 命中的文档必须落进 none 档，而不是被丢掉', async () => {
+  // 实测 bug：entry 只在 `summary.words.length` 时才 push 进 byDoc，
+  // 于是「扫过、确认干净」的文档完全不进 grade_counts，
+  // none 恒为 0、四档之和恒小于文档总数，报告看不出到底几篇是干净的。
+  const original = global.fetch;
+  try {
+    global.fetch = makeFetch([
+      ['/v1/doc/filedetail', { body: { id: 3101, topic_id: 10613, path: '干净.docx' } }],
+      ['/v1/doc/read', { body: { chunks: [{ chunk_id: 0, content: '今天天气很好，适合出门散步。' }] } }],
+    ]);
+    const scan = await mod.runSensitiveScan(CONFIG, { docIds: [3101] });
+    assert.strictEqual(scan.grade_counts.none, 1, '0 命中必须计入 none 档');
+    assert.strictEqual(scan.total_hit_docs, 0, '命中文档数不含 none 档');
+    assert.strictEqual(scan.graded_docs, 1, '分档合计应为 1');
+    assert.deepStrictEqual(
+      scan.clean_docs.map((d) => d.doc_id),
+      [3101],
+      '扫过确认干净的文档要单独列出，便于复核',
+    );
+    assert.strictEqual(scan.undetermined_count, 0, '这篇有正文，不属于无法判定');
+  } finally {
+    global.fetch = original;
+  }
+});
+
+test('runSensitiveScan：四档之和 + 无法判定 必须等于已遍历篇数', async () => {
+  const original = global.fetch;
+  try {
+    global.fetch = makeFetch([
+      ['/v1/doc/filedetail', { body: { id: 3102, topic_id: 10613, path: '命中.docx' } }],
+      ['/v1/doc/read', { body: { chunks: [{ chunk_id: 0, content: '这里出现客户名单和定价策略' }] } }],
+    ]);
+    const scan = await mod.runSensitiveScan(CONFIG, { docIds: [3102] });
+    const g = scan.grade_counts;
+    const sum = g.high + g.medium + g.low + g.none;
+    assert.strictEqual(sum, scan.graded_docs, 'graded_docs 必须等于四档之和');
+    assert.strictEqual(
+      scan.graded_docs + scan.undetermined_count,
+      scan.scope.scanned_docs,
+      '分档 + 无法判定 = 已遍历',
+    );
+    assert.strictEqual(scan.status, 'complete', '全部得出明确结论时应为 complete');
+  } finally {
+    global.fetch = original;
+  }
+});
+
+test('runSensitiveScan：没有可读正文的文档计入 undetermined，且状态降为 partial', async () => {
+  // 实测 bug（主题 11012）：文档记录在、遍历到了，但取不到可读正文。
+  // 它既不命中也不进 none，四档之和为 0，而 status 仍是 complete——
+  // 对外看起来和无命中一模一样，是最容易误判成「干净」的失败形态。
+  const original = global.fetch;
+  try {
+    global.fetch = makeFetch([
+      ['/v1/doc/filedetail', { body: { id: 3103, topic_id: 11012, path: '空壳.docx' } }],
+      ['/v1/doc/read', { body: { chunks: [] } }],
+    ]);
+    const scan = await mod.runSensitiveScan(CONFIG, { docIds: [3103] });
+    assert.strictEqual(scan.status, 'partial', '有文档没得出任何结论时不能报 complete');
+    assert.strictEqual(scan.undetermined_count, 1, '取不到正文的文档要计入无法判定');
+    assert.deepStrictEqual(
+      scan.undetermined_docs.map((d) => d.doc_id),
+      [3103],
+    );
+    assert.strictEqual(scan.grade_counts.none, 0, '取不到正文 ≠ 无命中，不能混进 none');
+    assert.strictEqual(scan.clean_docs.length, 0, '更不能算作「确认干净」');
+    assert.ok(
+      scan.warnings.some((w) => w.includes('无法判定') || w.includes('分档')),
+      '必须给出明确警告，不能静默',
+    );
+  } finally {
+    global.fetch = original;
+  }
+});
+
+test('报告抬头必须明示「无命中」档位与分档核对', async () => {
+  const original = global.fetch;
+  try {
+    global.fetch = makeFetch([
+      ['/v1/doc/filedetail', { body: { id: 3104, topic_id: 10613, path: '核对.docx' } }],
+      ['/v1/doc/read', { body: { chunks: [{ chunk_id: 0, content: '完全正常的一段工作记录。' }] } }],
+    ]);
+    const scan = await mod.runSensitiveScan(CONFIG, { docIds: [3104] });
+    const html = require('node:fs').readFileSync(scan.report.path, 'utf8');
+    assert.ok(html.includes('无命中 1'), `抬头应写出无命中篇数，实际未出现「无命中 1」`);
+    assert.ok(html.includes('分档核对'), '抬头必须有分档核对行');
+    assert.ok(html.includes('已分档 1'), '核对行要给出分档合计');
+  } finally {
+    global.fetch = original;
+  }
+});
+
+test('runSensitiveScan：传 with_context 时返回值带上命中位置明细', async () => {
+  const original = global.fetch;
+  try {
+    global.fetch = makeFetch([
+      ['/v1/doc/filedetail', { body: { id: 2102, topic_id: 10613, path: '位置2.docx' } }],
+      ['/v1/doc/read', {
+        body: { chunks: [{ chunk_id: 0, content: '前面的话客户名单后面的话' }] },
+      }],
+    ]);
+    const scan = await mod.runSensitiveScan(CONFIG, { docIds: [2102], withContext: true });
+    const doc = scan.by_doc[0];
+    assert.ok(Array.isArray(doc.spots) && doc.spots.length > 0, 'with_context 要返回位置明细');
+    assert.ok(doc.spots[0].context_head || doc.spots[0].context_tail, '位置明细要带上下文');
   } finally {
     global.fetch = original;
   }
@@ -516,6 +879,192 @@ test('runSensitiveScan：categories 只扫指定类别', async () => {
     assert.strictEqual(scan.by_doc.length, 1);
     const cats = Object.keys(scan.by_doc[0].by_category);
     assert.deepStrictEqual(cats, ['SECRET'], '只应命中企业涉密');
+  } finally {
+    global.fetch = original;
+  }
+});
+
+// ---------------------------------------------------------------- 号码分段归一化
+
+test('compactNumbers：号码内部的分隔符被吞掉，正文里的其它空格保留', () => {
+  const r = mod.compactNumbers('卡号 6222 0212 3456 7890 完结');
+  assert.strictEqual(r.text, '卡号 6222021234567890 完结');
+  // 映射表必须能把紧凑串下标换回原文下标，否则命中无法在原文里定位。
+  const at = r.text.indexOf('6');
+  assert.strictEqual(r.map[at], '卡号 6222'.indexOf('6'));
+});
+
+test('compactNumbers：相隔较远的数字段不能被拼成一个号码', () => {
+  // 「订单 2024 编号 8891」如果被拼成 20248891，就可能被当成长号码误报。
+  const r = mod.compactNumbers('订单 2024 编号 8891');
+  assert.strictEqual(r.text, '订单 2024 编号 8891', '非号码位置的空白必须原样保留');
+});
+
+test('PII：分段书写的银行卡号也要命中（真实文档普遍四位一组）', async () => {
+  const original = global.fetch;
+  try {
+    // 6222020000000007 是 Luhn 有效的卡号，按真实排版拆成四段。
+    global.fetch = makeFetch([
+      ['/v1/doc/filedetail', { body: { id: 4001, topic_id: 10613, path: '开户信息.docx' } }],
+      ['/v1/doc/read', { body: { chunks: [{ chunk_id: 0, content: '收款卡号 6222 0200 0000 0007 户名张三' }] } }],
+    ]);
+    const scan = await mod.runSensitiveScan(CONFIG, { docIds: [4001] });
+    assert.strictEqual(scan.by_doc.length, 1, '分段卡号必须被识别，否则整类号码漏检');
+    const pii = scan.by_doc[0].words.filter((w) => w.category === 'PII');
+    assert.ok(pii.some((w) => w.pii_type === '银行卡'), '应命中银行卡');
+  } finally {
+    global.fetch = original;
+  }
+});
+
+test('PII：分段书写的身份证号也要命中', async () => {
+  const original = global.fetch;
+  try {
+    const id = mod.buildIdCard({ area: '110101', birthday: '19900307', seq: '775' });
+    const spaced = id.replace(/^(\d{6})(\d{4})(\d{4})(\d{3}[\dX])$/, '$1 $2 $3 $4');
+    global.fetch = makeFetch([
+      ['/v1/doc/filedetail', { body: { id: 4002, topic_id: 10613, path: '身份证.docx' } }],
+      ['/v1/doc/read', { body: { chunks: [{ chunk_id: 0, content: `身份号码：${spaced}` }] } }],
+    ]);
+    const scan = await mod.runSensitiveScan(CONFIG, { docIds: [4002] });
+    assert.strictEqual(scan.by_doc.length, 1);
+    const pii = scan.by_doc[0].words.filter((w) => w.category === 'PII');
+    assert.ok(pii.some((w) => w.pii_type === '身份证'), '分段身份证必须命中');
+  } finally {
+    global.fetch = original;
+  }
+});
+
+test('PII：分段手机号也要命中', async () => {
+  const original = global.fetch;
+  try {
+    global.fetch = makeFetch([
+      ['/v1/doc/filedetail', { body: { id: 4003, topic_id: 10613, path: '通讯录.docx' } }],
+      ['/v1/doc/read', { body: { chunks: [{ chunk_id: 0, content: '联系电话 138 0013 8000' }] } }],
+    ]);
+    const scan = await mod.runSensitiveScan(CONFIG, { docIds: [4003] });
+    assert.strictEqual(scan.by_doc.length, 1);
+    const pii = scan.by_doc[0].words.filter((w) => w.category === 'PII');
+    assert.ok(pii.some((w) => w.pii_type === '手机号'), '分段手机号必须命中');
+  } finally {
+    global.fetch = original;
+  }
+});
+
+test('PII：跨块出现的同一个号码按出现次数计（同块内同号只算一次）', async () => {
+  const original = global.fetch;
+  try {
+    // 语义：号码「出现 2 次」就该算 2 次——这是次数统计，不是去重。
+    // 但**同一个块内**同号重复书写（含分隔符写法不同）只能算一次，
+    // 否则表格里同一个卡号被排版拆成两段就会重复计数。
+    global.fetch = makeFetch([
+      ['/v1/doc/filedetail', { body: { id: 4004, topic_id: 10613, path: '重复.docx' } }],
+      ['/v1/doc/read', {
+        body: {
+          chunks: [
+            // 同一个块里用两种书写方式写同一个号：必须只算一次
+            { chunk_id: 0, content: '卡号 6222 0200 0000 0007，核对《凭证》6222020000000007。' },
+          ],
+        },
+      }],
+    ]);
+    const scan = await mod.runSensitiveScan(CONFIG, { docIds: [4004] });
+    const pii = scan.by_doc[0].words.filter((w) => w.category === 'PII');
+    const total = pii.reduce((sum, w) => sum + w.count, 0);
+    assert.strictEqual(total, 1, `同一个块内同号只应算一次，实际 ${total} 次`);
+  } finally {
+    global.fetch = original;
+  }
+});
+
+// ---------------------------------------------------------------- 图片块的识别文本
+
+test('runSensitiveScan：图片块的 description 是唯一可扫文本，必须扫（主题开了摘要时）', async () => {
+  const original = global.fetch;
+  try {
+    // 实测形态（doc 140881）：content 只是占位，真正的文字在 description。
+    global.fetch = makeFetch([
+      ['/v1/doc/filedetail', { body: { id: 4101, topic_id: 10613, path: '扫描件.png' } }],
+      ['/v1/doc/read', {
+        body: {
+          chunks: [
+            {
+              chunk_id: 0,
+              type: 'image',
+              content: '',
+              description: '一张员工入职信息登记表，上面写着客户名单与身份证号。',
+              summary: '入职登记表',
+            },
+          ],
+        },
+      }],
+    ]);
+    const scan = await mod.runSensitiveScan(CONFIG, { docIds: [4101] });
+    assert.strictEqual(scan.by_doc.length, 1, 'description 里的词必须被扫到');
+    assert.ok(scan.by_doc[0].total_hits >= 1);
+  } finally {
+    global.fetch = original;
+  }
+});
+
+test('runSensitiveScan：图片块的 summary 也要扫', async () => {
+  const original = global.fetch;
+  try {
+    global.fetch = makeFetch([
+      ['/v1/doc/filedetail', { body: { id: 4102, topic_id: 10613, path: '照片.png' } }],
+      ['/v1/doc/read', {
+        body: {
+          chunks: [
+            { chunk_id: 0, type: 'image', content: '', description: '', summary: '内含客户名单的照片' },
+          ],
+        },
+      }],
+    ]);
+    const scan = await mod.runSensitiveScan(CONFIG, { docIds: [4102] });
+    assert.strictEqual(scan.by_doc.length, 1, '只有 summary 有内容时也必须命中');
+  } finally {
+    global.fetch = original;
+  }
+});
+
+test('runSensitiveScan：图片块的 description 与 content 相同不能算两遍', async () => {
+  const original = global.fetch;
+  try {
+    global.fetch = makeFetch([
+      ['/v1/doc/filedetail', { body: { id: 4103, topic_id: 10613, path: '图表.png' } }],
+      ['/v1/doc/read', {
+        body: {
+          chunks: [
+            { chunk_id: 0, type: 'image', content: '客户名单', description: '客户名单' },
+          ],
+        },
+      }],
+    ]);
+    const scan = await mod.runSensitiveScan(CONFIG, { docIds: [4103] });
+    const words = scan.by_doc[0].words.filter((w) => w.category === 'SECRET');
+    const total = words.reduce((sum, w) => sum + w.count, 0);
+    assert.strictEqual(total, 1, `同一段文字只应算一次，实际 ${total} 次`);
+  } finally {
+    global.fetch = original;
+  }
+});
+
+test('runSensitiveScan：主题没开摘要时图片块三个字段全空，仍要记入盲区', async () => {
+  const original = global.fetch;
+  try {
+    global.fetch = makeFetch([
+      ['/v1/doc/filedetail', { body: { id: 4104, topic_id: 10613, path: '老文档.docx' } }],
+      ['/v1/doc/read', {
+        body: {
+          chunks: [
+            { chunk_id: 0, content: '正文没有敏感内容。' },
+            { chunk_id: 1, type: 'image', content: '', description: '', summary: '', url: 'media/image1.png' },
+          ],
+        },
+      }],
+    ]);
+    const scan = await mod.runSensitiveScan(CONFIG, { docIds: [4104] });
+    assert.ok(scan.image_docs && scan.image_docs.length >= 1, '读不到文字的图片必须单列为盲区');
   } finally {
     global.fetch = original;
   }

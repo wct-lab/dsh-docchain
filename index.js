@@ -75,7 +75,7 @@ export const DEFAULT_VISION_KEY_REF = "IWHALE_API_KEY";
 /** Default gateway endpoint for image descriptions (OpenAI-compatible). */
 export const DEFAULT_VISION_URL = "https://lab.iwhalecloud.com/gpt-proxy/v1";
 /** Default vision model: the first entry of DEFAULT_VISION_CANDIDATES. */
-export const DEFAULT_VISION_MODEL = "doubao-seed-2.0-pro";
+export const DEFAULT_VISION_MODEL = "g-doubao-seed-2.1-pro";
 /**
  * Vision model candidates, ordered by overall capability.
  *
@@ -97,18 +97,25 @@ export const DEFAULT_VISION_MODEL = "doubao-seed-2.0-pro";
  * In short: all of the top four handle a single-row fan-out; **only the two
  * doubao models are reliable on two-row peer org charts**.
  *
+ * **The list was refreshed once (2026-12)**: a live check found 4 of the 5
+ * retired — `doubao-seed-2.0-pro`, `qwen3-vl-plus`, `glm-5v-turbo` and
+ * `g-gpt-5.6-sol` all returned `model_sunset` 404, as did the old fallback
+ * `g-deepseek-v4-flash`. The benchmark winner's successor
+ * `g-doubao-seed-2.1-pro` scored the same 6/6, so it now leads. The gateway
+ * pool rotates: on another 404, run list_models instead of trusting this list.
+ *
  * Override with `docchain_vision_candidates`; this list only applies when
  * nothing is configured.
  */
 export const DEFAULT_VISION_CANDIDATES = [
-  "doubao-seed-2.0-pro",
   "g-doubao-seed-2.1-pro",
-  "qwen3-vl-plus",
-  "glm-5v-turbo",
-  "g-gpt-5.6-sol",
+  "g-doubao-seed-2.1-turbo",
+  "g-qwen3.8-max",
+  "g-hy4",
+  "local-qwen3.8-27b",
 ];
 /** Fallback when the primary model is not enabled for the account. */
-export const DEFAULT_VISION_FALLBACK_MODEL = "g-deepseek-v4-flash";
+export const DEFAULT_VISION_FALLBACK_MODEL = "g-deepseek-flash";
 /** Default cap on one description (characters); keeps one image = one line. */
 export const DEFAULT_VISION_MAX_DESC_CHARS = 1200;
 /**

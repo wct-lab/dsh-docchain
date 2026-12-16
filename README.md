@@ -6,7 +6,7 @@ A DSH knowledge base and document conversion plugin bundling filename/content/me
 
 Its configuration page goes beyond a single endpoint: it keeps a list of **saved environments** — each with its own address and its own credential — switches between them in one click, and pre-selects **topics** per environment, so a later request can say "search this topic" without naming an id.
 
-Apart from `deep-research-advanced` (a pure instruction workflow with no script), every capability is also exposed as a **native tool**, executed in-process by the host instead of by shelling out to a script:
+Every capability is exposed as a **native tool**, executed in-process by the host instead of by shelling out to a script:
 
 | Tool | What it does |
 |---|---|
@@ -30,13 +30,7 @@ Apart from `deep-research-advanced` (a pure instruction workflow with no script)
 
 **What is still a skill**: the search/upload/convert/dedup capabilities above ship as native tools, so the model already sees them; a second SKILL.md only restates the same parameter list. Their `SKILL.md` files are therefore renamed to `SKILL.md.redundant` and archived — the scanner treats such a directory as a plain resource directory and skips it. **`scripts/` is untouched**: the tools `require` those very scripts in-process, so both paths share one implementation.
 
-Only three remain registered as skills (each carries instructions a tool schema cannot express):
-
-| Skill | Kind | Description |
-|---|---|---|
-| `deep-research-advanced` | SKILL.md only | Orchestrator-style multi-subagent deep research workflow (pure instructions, no scripts, no tool) |
-| `docchain-kg` | SKILL.md only | DocChain knowledge-graph **rules and conventions**: the automated-extraction endpoint is banned, `docchain_kg_cypher` is read-only, writes are confirmed with the user first, plus the graph's label layout. Parameter details live in the six `docchain_kg_*` tool schemas |
-| `docchain-sensitive-scan` | SKILL.md only | Sensitive-word scan grading rules and caveats (tool: `docchain_sensitive_scan`; under development) |
+**This package registers no skills at all**: every capability ships as a native tool. The two SKILL.md-only entries that remained — `deep-research-advanced` (a research methodology) and `docchain-kg` (graph rules and conventions) — have been removed; their content is covered by the native tools and by the tool schemas themselves, and requirements such as confirming before a graph write are enforced by tool parameters and host permissions.
 
 ## Installation
 
@@ -334,8 +328,12 @@ Things worth knowing:
 
 ```yaml
 docchain_vision_url: https://lab.iwhalecloud.com/gpt-proxy/v1
-docchain_vision_model: doubao-seed-2.0-pro         # fallback only: used when no chat model resolves
-docchain_vision_candidates: doubao-seed-2.0-pro,g-doubao-seed-2.1-pro,qwen3-vl-plus,glm-5v-turbo,g-gpt-5.6-sol
+docchain_vision_model: g-doubao-seed-2.1-pro       # fallback only: used when no chat model resolves
+docchain_vision_candidates: g-doubao-seed-2.1-pro,g-doubao-seed-2.1-turbo,g-qwen3.8-max,g-hy4,local-qwen3.8-27b
+                                                  # Refreshed 2026-12: 4 of the previous 5 had been
+                                                  # retired (model_sunset 404), including the old
+                                                  # fallback model. The gateway pool rotates — on another
+                                                  # 404, run list_models rather than trusting this list.
                                                   # comma-separated, best first. Order comes from a measured
                                                   # benchmark (5 models x 6 real org charts x 2 runs each):
                                                   # both doubao models were 6/6, qwen3-vl-plus scored 0 on
@@ -347,7 +345,7 @@ docchain_vision_candidates: doubao-seed-2.0-pro,g-doubao-seed-2.1-pro,qwen3-vl-p
                                                   # cordis.patch.yml, so a fresh install already has it.
 docchain_vision_judge_model:                      # leave empty to let the candidate list choose the judge.
                                                   # Set it explicitly to "" to read once (no judge).
-docchain_vision_fallback_model: g-deepseek-v4-flash   # used once when the primary model is unavailable
+docchain_vision_fallback_model: g-deepseek-flash      # used once when the primary model is unavailable
 docchain_vision_key_ref: IWHALE_API_KEY               # credential reference name
 docchain_vision_max_desc_chars: 1200                  # per-description character cap
 docchain_vision_diagram: on                           # structure diagrams as plantuml sketches; "off" = descriptions only
@@ -445,17 +443,15 @@ Each document also carries a readable reason (`因命中『客*单』8 处、『
 
 **Every hit is masked** — words render as `客*单`, numbers as `1101**********1234`. `with_context: true` adds a masked snippet of 12 characters either side; neither the report nor the reply contains plaintext sensitive words.
 
+**Grouped numbers are recognised too**: real documents typeset card and ID numbers in groups — `6222 0212 3456 7890`, `1101 0119 9003 0745 12`, `138-0013-8000`. Matching runs on a compacted copy of the text first. Without that, a four-by-four formatted card number **never matches at all** — a whole class of misses. Compaction only drops layout separators sitting between digits (at most two in a row), so `订单 2024 编号 8891` is never glued into a fake number.
+
+**Text inside images is scanned too**: an image chunk's `content` is usually empty; the actual text lives in the `description` / `summary` the service writes. When a topic has the summary mode enabled, images are turned into text at ingestion and land in those two fields — the scan reads them at no extra cost. Without the summary mode both fields are empty, the image content genuinely cannot be read, and the document is listed in `image_docs` with `blind_images` (how many images yielded no text).
+
 **Suspected legal citation**: when the 40 characters around a hit contain a statute name or an article number, the hit is flagged `law_citation` — **flagged, not suppressed**; regulation excerpts are still counted and a human decides whether it is a false positive.
 
-**Read the status**: only `complete` supports “no hits”; `partial` means “within what was scanned”; `failed` means the scan could not conclude. `failed_docs`, `unparsed_docs` and `image_docs` (images present, **no OCR**) all mean “not found ≠ not there” and must never be counted as low risk.
+**Read the status**: only `complete` supports “no hits”; `partial` means “within what was scanned”; `failed` means the scan could not conclude. `failed_docs`, `unparsed_docs` and `image_docs` (images whose text could not be read — check `blind_images`) all mean “not found ≠ not there” and must never be counted as low risk.
 
 **Report**: an HTML file in four zones (by document / by word / semantic leads / not-checked and image blind spots), named after the scope so different scans never overwrite each other.
-
-### deep-research-advanced — multi-subagent deep research
-
-A ReAct orchestrator-style deep-research workflow (pure instructions, no scripts): the main agent probes the topic, splits independent sub-tasks and dispatches them to parallel subagents; each subagent iterates on retrieval, close reading and deduction and returns a sub-report with its reasoning chain; the main agent cross-validates, reviews and **enforces at least two global loops** before deciding to stop. The final report is logic-closed, traceable and low-hallucination.
-
-**When to use** — complex, open-ended questions that need external evidence and logical deduction: industry analysis, market research, competitive analysis, policy interpretation, technology research, trend forecasting. Do not use it for simple Q&A or basic computation.
 
 ## Uninstall
 

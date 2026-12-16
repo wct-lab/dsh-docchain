@@ -6,7 +6,7 @@
 
 它的配置页不止一个服务地址：可以保存一组**常用环境**（每个环境有自己的地址与凭据）并一键切换，还能按环境预选**主题**，之后直接说"在这个主题里搜"而不必报 id。
 
-除 `deep-research-advanced`（纯指令工作流，无脚本）外，其余能力都以**原生工具**提供，由宿主进程内直接执行（不再经由 shell 跑脚本）：
+全部能力都以**原生工具**提供，由宿主进程内直接执行（不再经由 shell 跑脚本）：
 
 | 工具 | 说明 |
 |---|---|
@@ -30,13 +30,7 @@
 
 **哪些还注册成技能**：上表里的检索/上传/转换/查重能力已经有原生工具，模型直接看得到工具，再给一份 SKILL.md 只是把同一套参数说明重复一遍，因此这些目录下的 `SKILL.md` 已改名为 `SKILL.md.redundant` 归档——扫描时被当作普通资源目录跳过，不再注册为技能。**`scripts/` 保持原样**，因为工具进程内 `require` 的就是这些脚本，两条路径共用同一份实现。
 
-只有以下三个仍是技能（都是提示词承载的规则，工具 schema 表达不了）：
-
-| 技能 | 形态 | 说明 |
-|---|---|---|
-| `deep-research-advanced` | 仅 SKILL.md | 主控式多子智能体深度研究工作流（纯指令，无脚本、无工具） |
-| `docchain-kg` | 仅 SKILL.md | DocChain 知识图谱的**纪律与常识**：禁止后端自动抽取接口、`docchain_kg_cypher` 只读、写操作先确认、图谱标签结构。具体参数以 6 个 `docchain_kg_*` 工具的 schema 为准 |
-| `docchain-sensitive-scan` | 仅 SKILL.md | 敏感词扫描的定级口径与注意事项（工具 `docchain_sensitive_scan`；开发中） |
+**本包不再注册任何技能**：全部能力都以原生工具提供。原先仅靠 SKILL.md 承载的 `deep-research-advanced`（研究成果方法论）与 `docchain-kg`（图谱纪律与常识）已移除——它们的内容分别被「原生工具」与工具自身的 schema 覆盖；图谱写操作先确认等要求由工具参数与宿主权限机制保证。
 
 ## 安装
 
@@ -334,8 +328,11 @@ Bundle 插入一个 Host 插件（`dsh-docchain`），激活时在 `ctx.skills` 
 
 ```yaml
 docchain_vision_url: https://lab.iwhalecloud.com/gpt-proxy/v1
-docchain_vision_model: doubao-seed-2.0-pro         # 兜底：取不到对话模型时才用
-docchain_vision_candidates: doubao-seed-2.0-pro,g-doubao-seed-2.1-pro,qwen3-vl-plus,glm-5v-turbo,g-gpt-5.6-sol
+docchain_vision_model: g-doubao-seed-2.1-pro       # 兜底：取不到对话模型时才用
+docchain_vision_candidates: g-doubao-seed-2.1-pro,g-doubao-seed-2.1-turbo,g-qwen3.8-max,g-hy4,local-qwen3.8-27b
+                                                  # 2026-12 已按网关现状刷新：原清单 5 个里 4 个
+                                                  # 已下线（返回 model_sunset 404），含原兜底模型。
+                                                  # 网关模型池会变，再遇 404 先跑 list_models 核对。
                                                   # 逗号分隔，最好在前。顺序来自实测横评
                                                   # （5 模型 × 6 张真实组织架构图 × 每张 2 次）：
                                                   # doubao 两个全对；qwen 在"两排平级"图上 0 分；
@@ -345,7 +342,7 @@ docchain_vision_candidates: doubao-seed-2.0-pro,g-doubao-seed-2.1-pro,qwen3-vl-p
                                                   # （同一个模型读两遍拿不到第二视角）。
                                                   # 已写进插件自带的 cordis.patch.yml，装上就有。
 docchain_vision_judge_model:                      # 留空 = 由候选列表挑复核模型；显式写 "" = 只读一遍（不复核）
-docchain_vision_fallback_model: g-deepseek-v4-flash   # 主模型不可用时自动降级一次
+docchain_vision_fallback_model: g-deepseek-flash      # 主模型不可用时自动降级一次
 docchain_vision_key_ref: IWHALE_API_KEY               # 凭据引用名
 docchain_vision_max_desc_chars: 1200                  # 单条描述字数上限（超出按句末截断）
 docchain_vision_diagram: on                           # 结构图输出 plantuml 草图；off = 全部只写描述
@@ -492,21 +489,26 @@ HTML 写失败时降级为 Markdown。超过 40 组时 payload 精简（`payload
 **命中一律脱敏**：词显示为 `客*单`，号码显示为 `1101**********1234`。
 `with_context: true` 时给命中处前后各 12 字的脱敏骨架，报告与回复都不出现明文敏感词。
 
+号码**分段书写也能识别**：`6222 0212 3456 7890`、`1101 0119 9003 0745 12`、`138-0013-8000`
+这类按真实排版加了空格或短横的写法，会先做紧凑化再匹配。不这样做的话，真实文档里
+按四位一组排版的银行卡号**一个都匹配不到**，属于整类漏检。紧凑化只吞"数字与数字之间"
+的排版分隔符、最多连续 2 个，所以 `订单 2024 编号 8891` 不会被拼成假号码。
+
+**图片里的文字也扫**：图片块的 `content` 通常是空的，内容在服务端写入的
+`description` / `summary` 里。主题开启摘要模式时，图片在入库阶段就被识别成文本存进
+这两个字段，本工具直接扫它们（零额外调用）。主题没开摘要时两者都是空的，图片内容
+确实读不到，会记进 `image_docs` 并给出 `blind_images`（读不到文字的张数）。
+
 **疑似法规引用**：命中词前后 40 字含《……法》《……条例》或「第 N 条」时标 `law_citation`——
 **只标记不压制**，法条节选文档仍计入命中，是否算误报由人判断。
 
 **状态要看清**：`complete` 才能说"没有命中"；`partial` 只能说"已检测部分"；`failed` 表示无法判断。
-`failed_docs`（读取失败）、`unparsed_docs`（无可读正文）、`image_docs`（含图片但**未做 OCR**）
+`failed_docs`（读取失败）、`unparsed_docs`（无可读正文）、`image_docs`（含**读不到文字**的图片，
+看 `blind_images` 张数）
 都是「没查到 ≠ 没问题」，不能算进低风险。
 
 **报告**：HTML，分「按文档 / 按敏感词 / 语义线索 / 未完成检测与图片盲区」四区，
 文件名带扫描范围，不同范围不互相覆盖。
-
-### deep-research-advanced（高级深度研究）
-
-面向 ReAct 单智能体的主控式多子智能体深度研究工作流（纯指令，无脚本）：主智能体试探摸底、拆分独立任务并行下发；子智能体自主迭代检索、精读、推导，输出带推导链路的子报告；主智能体汇总交叉推演、复盘深化，**强制保底 2 轮全局循环**后自主判定终止。最终生成逻辑闭环、推导清晰、低幻觉、可溯源的研究报告。
-
-**适用场景**：复杂、开放性、需外部资料佐证、需逻辑推演的研究问题——行业分析、市场调研、竞品剖析、政策解读、技术调研、趋势预测。简单问答、闲聊、基础计算禁止使用。
 
 ## 卸载
 

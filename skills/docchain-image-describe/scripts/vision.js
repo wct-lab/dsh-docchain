@@ -34,8 +34,8 @@ const MAX_RETRIES_TRANSIENT = 1;
 const RETRY_BASE_MS = 900;
 
 /** 默认模型与兜底模型由调用方注入，这里只留安全默认值。 */
-const DEFAULT_MODEL = 'qwen3-vl-plus';
-const DEFAULT_FALLBACK_MODEL = 'g-deepseek-v4-flash';
+const DEFAULT_MODEL = 'g-doubao-seed-2.1-pro';
+const DEFAULT_FALLBACK_MODEL = 'g-deepseek-flash';
 
 /** 视觉侧的业务失败，与脚本层的 DocchainError 共用同一套错误码词汇。 */
 class VisionError extends Error {

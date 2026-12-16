@@ -424,12 +424,13 @@ const BASE = { url: 'https://example.test/v1', key: 'k' };
 
 test('用户选中的主模型与复核模型相同时，复核自动换一个不同的', () => {
   const cfg = resolveWith(
-    { ...BASE, model: 'doubao-seed-2.0-pro', judgeModel: 'qwen3-vl-plus' },
+    { ...BASE, model: 'g-doubao-seed-2.1-pro', judgeModel: 'qwen3-vl-plus' },
     { model: 'qwen3-vl-plus' },
   );
   assert.strictEqual(cfg.model, 'qwen3-vl-plus');
   assert.notStrictEqual(cfg.judgeModel, cfg.model, '复核模型不能和主模型相同');
-  assert.strictEqual(cfg.judgeModel, 'doubao-seed-2.0-pro', '应换成默认复核模型');
+  // 默认复核模型取候选清单里第一个与主模型不同的项，也就是候选第一位。
+  assert.strictEqual(cfg.judgeModel, 'g-doubao-seed-2.1-pro', '应换成默认复核模型');
 });
 
 test('主模型换成复核模型的默认值时，复核改走另一个推荐模型', () => {

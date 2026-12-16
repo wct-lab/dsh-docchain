@@ -5,7 +5,8 @@
       config:
         # 视觉模型候选，按综合能力从高到低。第一个可用的当主模型兜底，
         # 复核模型取其中第一个「可用且与主模型不同」的。
-        # 顺序来自实测横评（5 模型 × 6 张真实组织架构图 × 每张 2 次）：
+        # 顺序来自实测横评（5 模型 × 6 张真实组织架构图 × 每张 2 次）；
+        # 2026-12 按网关现状刷新：原清单 5 个里 4 个已下线（model_sunset 404）。
         #   doubao 两个 6/6 全对；qwen 两排平级图 0 分；glm 会把简单扇出误判成描述。
         # 本机想覆盖：在本 profile 的 cordis.patch.yml 里再写一次即可。
-        docchain_vision_candidates: doubao-seed-2.0-pro,g-doubao-seed-2.1-pro,qwen3-vl-plus,glm-5v-turbo,g-gpt-5.6-sol
+        docchain_vision_candidates: g-doubao-seed-2.1-pro,g-doubao-seed-2.1-turbo,g-qwen3.8-max,g-hy4,local-qwen3.8-27b
