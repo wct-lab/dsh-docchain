@@ -866,6 +866,311 @@ test('未命中区必须说明「仅文本检测」，且含图片的文档仍�
   }
 });
 
+// ------------------------------------------------- 跨分隔符匹配
+
+/** 造一个只含内置词库的 matcher，供 matchText 直接调用。 */
+function builtinMatcher(mod_) {
+  const rs = mod_.buildRuleSet({});
+  const entries = rs.words.map((w) => ({
+    word: w.word,
+    category: w.category,
+    source: w.source,
+    needle: mod_.normalizeForMatch(w.word),
+  }));
+  return { entries, ignoreCase: true };
+}
+
+/** 取 matchText 结果里某个词的合计次数。 */
+function countOf(hits, word) {
+  return hits
+    .filter((h) => h.kind === 'word_summary' && h.word === word)
+    .reduce((sum, h) => sum + h.count, 0);
+}
+
+test('词条匹配能跨分隔符：插空格/短横/换行都不再漏检', () => {
+  // 实测 bug：词条一直是原文逐字 indexOf，「客户 名单」「客户-名单」「客户\n名单」
+  // 全部 0 命中。排版把词拆开是常态（表格换行、两端对齐、手工加空格），
+  // 不是对抗性绕过，却造成整类漏检。
+  const matcher = builtinMatcher(mod);
+  const NL = String.fromCharCode(10);
+  const cases = [
+    ['客户名单', '原文'],
+    ['客户 名单', '半角空格'],
+    ['客户' + String.fromCharCode(0x3000) + '名单', '全角空格'],
+    ['客户-名单', '短横'],
+    ['客户' + String.fromCharCode(0x2014) + '名单', '破折号'],
+    ['客户' + NL + '名单', '换行'],
+    ['客户' + String.fromCharCode(9) + '名单', '制表符'],
+    ['客户' + String.fromCharCode(0x200b) + '名单', '零宽空格'],
+    ['客 户 名 单', '逐字插空格'],
+  ];
+  for (const [text, label] of cases) {
+    const hits = mod.matchText(text, matcher, { piiEnabled: true });
+    assert.strictEqual(countOf(hits, '客户名单'), 1, `${label} 应当命中「客户名单」`);
+  }
+});
+
+test('跨分隔符命中后，offset 与上下文必须落回原文正确位置', () => {
+  // 压缩分隔符会改变长度，下标必须靠 map 换回原文。
+  // 换算错了会「按归一化串取、却用原文切片」，上下文整段错位。
+  const matcher = builtinMatcher(mod);
+  const raw = '甲甲客户 名单乙乙';
+  const hits = mod.matchText(raw, matcher, { piiEnabled: true });
+  const spot = hits.find((h) => h.kind === 'word' && h.word === '客户名单');
+  assert.ok(spot, '应当有明细命中');
+  assert.strictEqual(spot.offset, 2, 'offset 必须是原文下标（「甲甲」各占一位）');
+  assert.strictEqual(raw.slice(spot.offset, spot.offset + 5), '客户 名单', 'offset 处切出来应是原文的带分隔写法');
+  assert.strictEqual(spot.context_head, '甲甲', '上文应取原文');
+  assert.strictEqual(spot.context_tail, '乙乙', '下文应取原文');
+});
+
+test('跨分隔符合并有上限：相隔太远的两个字不能拼成词', () => {
+  // 否则「客户……名单」跨表格单元格、跨段落都会被拼起来，凭空造出命中。
+  const matcher = builtinMatcher(mod);
+  // WORD_SEPARATOR_MAX = 3，连续 4 个及以上空格就不合并。
+  const far = '客户    名单';
+  const hits = mod.matchText(far, matcher, { piiEnabled: true });
+  assert.strictEqual(countOf(hits, '客户名单'), 0, '4 个空格超出上限，不应命中');
+
+  // 首尾分隔符必须保留，不能因为压缩导致整体偏移左移。
+  const edge = '  客户名单  ';
+  const edgeHits = mod.matchText(edge, matcher, { piiEnabled: true });
+  const edgeSpot = edgeHits.find((h) => h.kind === 'word' && h.word === '客户名单');
+  assert.ok(edgeSpot, '首尾带空格也要命中');
+  assert.strictEqual(edgeSpot.offset, 2, '首部两个空格不能被吞掉');
+});
+
+test('号码路径不受影响：原来能吃分段空格，改动后仍然能吃', () => {
+  // compactNumbers 早已处理号码分段。这次只动词条路径，绝不能把它改坏。
+  const matcher = builtinMatcher(mod);
+  for (const text of ['13912345678', '139 1234 5678', '139-1234-5678']) {
+    const hits = mod.matchText(text, matcher, { piiEnabled: true });
+    const phone = hits.filter((h) => h.kind === 'pii' && h.pii_type === '手机号');
+    assert.strictEqual(phone.length, 1, `${text} 应识别为手机号`);
+    assert.strictEqual(phone[0].count, 1);
+  }
+});
+
+// ------------------------------------------------- total_hits 计数口径
+
+test('summarizeDocHits：total_hits 必须等于各词次数之和，不能把明细条目重复计一次', () => {
+  // 实测 bug：`total += hit.count ?? 1` 写在循环最前面，于是
+  //   · kind='word' 明细条目没有 count，被 `?? 1` 当成 1 次；
+  //   · kind='word_summary' 才是真实次数汇总，又加一次。
+  // 「这里出现客户名单」（实际只命中 1 次）因此报成 total_hits = 2。
+  // 影响是报告上的「N 处」整体虚高，重复率越高的文档虚高越接近一倍
+  // （实测 140359 的 214 处里只有 114 处真实）。
+  const matcher = builtinMatcher(mod);
+  const cases = [
+    ['这里出现客户名单', 1],
+    ['客户名单 客户名单', 2],
+    ['客户名单 定价策略', 2],
+    ['13912345678', 1],
+    ['客户名单 13912345678', 2],
+  ];
+  for (const [text, expect] of cases) {
+    const hits = mod.matchText(text, matcher, { piiEnabled: true });
+    const summary = mod.summarizeDocHits([{ order: 0, chunk_id: 0, hits }]);
+    const sumWords = summary.words.reduce((sum, w) => sum + w.count, 0);
+    assert.strictEqual(summary.total_hits, expect, `「${text}」实际命中 ${expect} 次，total_hits 不该是 ${summary.total_hits}`);
+    assert.strictEqual(summary.total_hits, sumWords, 'total_hits 必须与各词次数之和一致');
+  }
+});
+
+test('summarizeDocHits：同一个词命中多次时 total_hits 等于真实次数，不翻倍', () => {
+  const matcher = builtinMatcher(mod);
+  const hits = mod.matchText('客户名单和客户名单还有客户名单', matcher, { piiEnabled: true });
+  const summary = mod.summarizeDocHits([{ order: 0, chunk_id: 0, hits }]);
+  assert.strictEqual(summary.total_hits, 3, '三次命中应报 3');
+  assert.strictEqual(summary.words[0].count, 3);
+});
+
+// ------------------------------------------------- PII 覆盖补全
+
+/** 取一段文本里的 PII 类型集合。 */
+function piiTypesOf(text) {
+  const hits = mod.matchText(text, builtinMatcher(mod), { piiEnabled: true });
+  return hits.filter((h) => h.kind === 'pii').map((h) => h.pii_type);
+}
+
+test('固定电话：区号正确才算，日期与编号不能误报', () => {
+  // 固话原先完全没覆盖——`010-62345678` 在合同、简历里比手机号更常见。
+  // 但只按「0xx + 数字」的形状匹配，`2024012345`、`2024-1234567` 都会中招，
+  // 所以必须走区号白名单校验（validLandline）。
+  for (const text of ['联系电话 010-62345678', '电话 021-62345678', '0571-88889999', '0755-88889999', '010 62345678']) {
+    assert.ok(piiTypesOf(text).includes('固定电话'), `${text} 应识别为固定电话`);
+  }
+  for (const text of ['订单号 2024012345', '日期 2024-1234567', '编号 20240123456789', '金额 2024012345 元']) {
+    assert.ok(!piiTypesOf(text).includes('固定电话'), `${text} 是编号不是电话，不该误报`);
+  }
+});
+
+test('统一社会信用代码：校验位正确才认', () => {
+  // 18 位「两字母 + 六数字 + 十码」的串在订单号、项目号里很常见，
+  // 不做 GB 32100 校验位检查会大量误报。
+  const chars = '0123456789ABCDEFGHJKLMNPQRTUWXY';
+  const weights = [1, 3, 9, 27, 19, 26, 16, 17, 20, 29, 25, 13, 8, 24, 10, 30, 28];
+  const make = (base17) => {
+    let sum = 0;
+    for (let i = 0; i < 17; i += 1) sum += chars.indexOf(base17[i]) * weights[i];
+    return base17 + chars[(31 - (sum % 31)) % 31];
+  };
+  const good = make('91310000MA1K35QX0');
+  assert.strictEqual(mod.validCreditCode(good), true, '合法校验位应通过');
+  assert.ok(piiTypesOf(`统一社会信用代码 ${good}`).includes('统一社会信用代码'));
+  // 校验位错一位就不该认。
+  const bad = good.slice(0, 17) + (good[17] === '0' ? '1' : '0');
+  assert.strictEqual(mod.validCreditCode(bad), false);
+  assert.ok(!piiTypesOf(`项目编号 ${bad}`).includes('统一社会信用代码'));
+});
+
+test('港澳通行证 / QQ / 微信：带上下文才认，裸数字不误报', () => {
+  assert.ok(piiTypesOf('证件号 C12345678').includes('港澳通行证'));
+  for (const text of ['QQ 88776655', 'QQ号：88776655', 'QQ号 88776655', 'QQ：88776655', 'q q 88776655']) {
+    assert.ok(piiTypesOf(text).includes('QQ号'), `${text} 应识别为 QQ 号`);
+  }
+  for (const text of ['微信号：zhangsan_88', '微信号 wxid_abc123456', '加微信 abcdef123']) {
+    assert.ok(piiTypesOf(text).includes('微信号'), `${text} 应识别为微信号`);
+  }
+  // 没有上下文的裸数字绝不能当 QQ 号——订单号、金额都是这个形状。
+  assert.ok(!piiTypesOf('金额 88776655').includes('QQ号'), '裸数字不能识别成 QQ 号');
+});
+
+// ------------------------------------------------- 词表：合规词不能把公文判高风险
+
+test('合规流程词归入语义线索：正常公文不能因此被判高风险', () => {
+  // 实测踩坑：把「劳动合同」「工资单」「项目预算」「招标文件」放进计分类后，
+  // 一份正常的劳动合同管理办法、乃至《劳动合同法》条文本身都被判成高风险，
+  // 检测结果失去区分度。它们必须留在 SEMANTIC——仍然列出来，但不参与定级。
+  const matcher = builtinMatcher(mod);
+  const grade = (text) => {
+    const hits = mod.matchText(text, matcher, { piiEnabled: true });
+    const summary = mod.summarizeDocHits([{ order: 0, chunk_id: 0, hits }]);
+    return mod.gradeDocument(summary.words).level;
+  };
+  const normalDocs = [
+    '我司拟签订劳动合同，员工工资单按月发放，项目预算已审批，招标文件见附件。',
+    '《中华人民共和国劳动合同法》规定，用人单位应当与劳动者订立书面劳动合同。',
+    '关于规范员工离职证明开具流程的通知',
+    '人事档案管理规定：员工花名册每年更新一次。',
+  ];
+  for (const doc of normalDocs) {
+    assert.strictEqual(grade(doc), 'none', `正常公文不该被判高风险：${doc}`);
+  }
+  // 但真正的涉密文档必须仍然是 high，不能被这次调整拉低敏感度。
+  assert.strictEqual(grade('本文件为商业秘密，含客户名单与定价策略，请勿外传。'), 'high');
+  assert.strictEqual(grade('数据库密码 Ht@2024，root密码见附件。'), 'high');
+});
+
+test('词表没有跨类别重复：同一个词不能同时进计分类和语义线索', () => {
+  // 规则：同一个词放进两个计分类会让等级按「先出现者」算，说不清楚。
+  const rs = mod.buildRuleSet({});
+  const seen = new Map();
+  const dups = [];
+  for (const w of rs.words) {
+    if (seen.has(w.word)) dups.push(`${w.word}: ${seen.get(w.word)} + ${w.category}`);
+    else seen.set(w.word, w.category);
+  }
+  assert.deepStrictEqual(dups, [], `存在重复词条：${dups.join('; ')}`);
+});
+
+// ------------------------------------------------- 全库按主题分批
+
+test('全库扫描默认按主题分片，返回下一片起点与「还有更多」标记', async () => {
+  // 实测：全库 2944 个主题、数万篇正文，一次扫完要半小时以上，
+  // 会被超时中断、报告也大到没法用。所以默认按 50 个主题一片分批。
+  const original = global.fetch;
+  try {
+    // 造 120 个主题，每个主题 1 篇文档。默认分片 50 → 第一次只扫 50 个。
+    const topics = Array.from({ length: 120 }, (_, i) => 7000 + i);
+    const rowsByTopic = new Map(topics.map((id) => [id, { id: id * 10, topic_id: id, path: `doc-${id}.docx` }]));
+    const listBody = (page) => {
+      const size = 500;
+      const start = (page - 1) * size;
+      const slice = topics.slice(start, start + size);
+      return { data: slice.map((id) => ({ id })), total: topics.length };
+    };
+    global.fetch = async (url) => {
+      const u = String(url);
+      const ok = (body) => ({ ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) });
+      // 实际接口：主题 /v1/topic/list_by_pagination，文档 /v1/doc/list?topic_id=
+      if (u.includes('/v1/topic/list_by_pagination')) {
+        const m = u.match(/[?&]page=(\d+)/);
+        // 真实接口返回两层：{success:true, data:{total, data:[...]}}
+        return ok({ success: true, data: listBody(m ? Number(m[1]) : 1) });
+      }
+      if (u.includes('/v1/doc/list')) {
+        const t = u.match(/[?&]topic_id=(\d+)/);
+        const row = rowsByTopic.get(Number(t ? t[1] : 0));
+        return ok({ data: row ? [row] : [], total: row ? 1 : 0 });
+      }
+      if (u.includes('/v1/doc/filedetail')) {
+        const id = Number((u.match(/[?&]doc_id=(\d+)/) || [])[1]);
+        return ok({ id, topic_id: Math.floor(id / 10), path: `doc-${id}.docx` });
+      }
+      if (u.includes('/v1/doc/read')) {
+        return ok({ chunks: [{ chunk_id: 0, content: '完全正常的一段文字。' }] });
+      }
+      return { ok: false, status: 404, json: async () => ({}), text: async () => '{}' };
+    };
+    const scan = await mod.runSensitiveScan(CONFIG, {});
+    assert.strictEqual(scan.scope.topic_total, 120, '必须回报主题总数');
+    assert.strictEqual(scan.scope.topic_from, 1, '第一片从第 1 个主题开始');
+    assert.ok(scan.scope.topic_to <= 50, `默认分片应不超过 50（实际到 ${scan.scope.topic_to}）`);
+    assert.strictEqual(scan.scope.topic_has_more, true, '还有下一片');
+    assert.strictEqual(scan.scope.topic_next_offset, scan.scope.topic_to, '下一片起点 = 本片终点');
+    assert.ok(
+      scan.warnings.some((w) => w.includes('全库共 120 个主题') && w.includes('topic_offset=')),
+      '必须明确告诉调用方「只扫了一片」以及怎么继续',
+    );
+  } finally {
+    global.fetch = original;
+  }
+});
+
+test('topic_limit 生效，最后一片不再提示续扫', async () => {
+  const original = global.fetch;
+  try {
+    const topics = [8001, 8002, 8003];
+    global.fetch = async (url) => {
+      const u = String(url);
+      const ok = (body) => ({ ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) });
+      if (u.includes('/v1/topic/list_by_pagination')) {
+        const m = u.match(/[?&]page=(\d+)/);
+        return ok({
+          success: true,
+          data: { total: topics.length, data: (m && Number(m[1]) > 1 ? [] : topics).map((id) => ({ id })) },
+        });
+      }
+      if (u.includes('/v1/doc/list')) {
+        const t = u.match(/[?&]topic_id=(\d+)/);
+        return ok({ data: t ? [{ id: Number(t[1]) * 10, topic_id: Number(t[1]), path: 'x.docx' }] : [], total: 1 });
+      }
+      if (u.includes('/v1/doc/filedetail')) {
+        const id = Number((u.match(/[?&]doc_id=(\d+)/) || [])[1]);
+        return ok({ id, topic_id: Math.floor(id / 10), path: 'x.docx' });
+      }
+      if (u.includes('/v1/doc/read')) return ok({ chunks: [{ chunk_id: 0, content: '正常文字。' }] });
+      return { ok: false, status: 404, json: async () => ({}), text: async () => '{}' };
+    };
+    // 从 0 开始、限 2 个 → 还有 1 个没扫
+    const a = await mod.runSensitiveScan(CONFIG, { topicOffset: 0, topicLimit: 2 });
+    assert.strictEqual(a.scope.topic_to, 2);
+    assert.strictEqual(a.scope.topic_has_more, true);
+    assert.strictEqual(a.scope.topic_next_offset, 2);
+    // 接着扫：从 2 开始 → 覆盖最后 1 个，不再有下一片
+    const b = await mod.runSensitiveScan(CONFIG, { topicOffset: 2, topicLimit: 2 });
+    assert.strictEqual(b.scope.topic_from, 3);
+    assert.strictEqual(b.scope.topic_has_more, false, '已是最后一片');
+    assert.ok(
+      b.warnings.some((w) => w.includes('已是最后一片') || w.includes('全库扫描完成')),
+      '最后一片要明确说「扫完了」',
+    );
+  } finally {
+    global.fetch = original;
+  }
+});
+
 test('runSensitiveScan：传 with_context 时返回值带上命中位置明细', async () => {
   const original = global.fetch;
   try {
