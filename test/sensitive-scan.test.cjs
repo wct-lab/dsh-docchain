@@ -796,6 +796,76 @@ test('报告抬头必须明示「无命中」档位与分档核对', async () =>
   }
 });
 
+// ------------------------------------------------- 未命中分区
+
+test('报告把「未见命中」的文档单独放进「未命中」区，不再混在「按文档」里', async () => {
+  // 0 命中的文档现在会进 by_doc（为了让四档之和对上账），但它们和「有命中待处置」
+  // 是两种性质。混在同一份清单里，处置的人要翻到底才知道哪些已通过，
+  // 也容易把「未见命中」误读成「没检测」。
+  const original = global.fetch;
+  try {
+    // 按 doc_id 路由，避免并发下用共享游标取错内容。
+    // 真实请求形如 `/v1/doc/read?doc_id=3201&read_format=json`，参数名是 doc_id。
+    // 3201 有命中，3202 文本干净。
+    const idOf = (url) => Number((String(url).match(/[?&]doc_id=(\d+)/) || [])[1]);
+    global.fetch = makeFetch([
+      ['/v1/doc/filedetail', (url) => {
+        const id = idOf(url);
+        return { body: { id, topic_id: 10613, path: id === 3201 ? '命中.docx' : '干净.docx' } };
+      }],
+      ['/v1/doc/read', (url) => {
+        const content = idOf(url) === 3201 ? '这里出现客户名单' : '完全正常的一段记录。';
+        return { body: { chunks: [{ chunk_id: 0, content }] } };
+      }],
+    ]);
+    const scan = await mod.runSensitiveScan(CONFIG, { docIds: [3201, 3202] });
+    const html = require('node:fs').readFileSync(scan.report.path, 'utf8');
+    assert.ok(html.includes('data-sec="sec-none"'), '报告必须有「未命中」分区');
+    assert.ok(html.includes('未命中（1 篇）'), '未命中区标题要带篇数');
+    // 「未命中」区里出现的文档名，不能在有命中的那批里。
+    const noneSeg = html.slice(html.indexOf('id="sec-none"'));
+    assert.ok(noneSeg.includes('干净.docx'), '0 命中的文档要落在未命中区');
+    const docSegEnd = html.indexOf('id="sec-none"');
+    const docSeg = html.slice(html.indexOf('id="sec-doc"'), docSegEnd);
+    assert.ok(docSeg.includes('命中.docx'), '有命中的文档留在「按文档」区');
+    assert.ok(!docSeg.includes('干净.docx'), '「按文档」区不能再出现 0 命中的文档');
+  } finally {
+    global.fetch = original;
+  }
+});
+
+test('未命中区必须说明「仅文本检测」，且含图片的文档仍保留盲区标记', async () => {
+  // 「未命中」是本轮检测能力下的结论，不是永久安全。含图片的文档照样进本区
+  // （将来接入图片 OCR 后 risk_level 重算，它们会自动离开），但必须带
+  // 「含图片未检测」标记，否则等于把「图片没扫」说成「图片也干净」。
+  const original = global.fetch;
+  try {
+    global.fetch = makeFetch([
+      ['/v1/doc/filedetail', { body: { id: 3301, topic_id: 10613, path: '带图.docx' } }],
+      ['/v1/doc/read', {
+        body: {
+          chunks: [
+            { chunk_id: 0, content: '一段正常文字内容，没有敏感词。' },
+            { chunk_id: 1, type: 'image', content: '' },
+          ],
+        },
+      }],
+    ]);
+    const scan = await mod.runSensitiveScan(CONFIG, { docIds: [3301] });
+    const html = require('node:fs').readFileSync(scan.report.path, 'utf8');
+    const noneSeg = html.slice(html.indexOf('id="sec-none"'));
+    assert.ok(noneSeg.includes('带图.docx'), '文本干净的文档仍应进未命中区');
+    assert.ok(noneSeg.includes('含图片未检测'), '必须保留图片盲区标记');
+    assert.ok(
+      noneSeg.includes('本轮检测范围') || noneSeg.includes('文本'),
+      '分区说明要写明这是仅文本的结论，不是永久安全',
+    );
+    assert.strictEqual(scan.grade_counts.none, 1, '四档之和仍要对得上');
+  } finally {
+    global.fetch = original;
+  }
+});
+
 test('runSensitiveScan：传 with_context 时返回值带上命中位置明细', async () => {
   const original = global.fetch;
   try {
