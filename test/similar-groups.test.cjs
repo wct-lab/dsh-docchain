@@ -1754,7 +1754,7 @@ test('检测结论只在四个区全空时出现', () => {
 });
 
 test('检测结论本身也放进统一的分区框里', () => {
-  // 其他四个区都是「标题 + 说明」的 secblock，结论区不该是标题裸奔、说明在外面。
+  // 全部分区都用同一个 secfold：标题、说明与正文留在外层详细信息里。
   const empty = {
     ...samplePayload(),
     groups: [],
@@ -1772,10 +1772,11 @@ test('检测结论本身也放进统一的分区框里', () => {
   const html = mod.buildGroupListHtml(empty);
   // 直接按区块定位：页面前面的名词解释/目录里也可能出现"结论"字样，
   // 用 indexOf('检测结论') 当锚点会撞到别处。
-  const blockStart = html.lastIndexOf('<div class="secblock"><h2 class="secsep" id="sec-verdict">');
-  assert.ok(blockStart >= 0, '结论区要用统一的分区框');
-  const blockEnd = html.indexOf('<footer>', blockStart);
-  const block = html.slice(blockStart, blockEnd > blockStart ? blockEnd : undefined);
+  const blockStart = html.lastIndexOf('<details class="secfold" id="sec-verdict"');
+  assert.ok(blockStart >= 0, '结论区要有整区可折叠的外层');
+  const blockEnd = html.indexOf('</div></details></section>', blockStart);
+  assert.ok(blockEnd > blockStart, '结论说明被外层收起区包住');
+  const block = html.slice(blockStart, blockEnd);
   assert.ok(block.includes('检测结论'), `标题在框内\n${block.slice(0, 300)}`);
   assert.ok(block.includes('class="secnote"'), '说明要在同一个框里');
   assert.ok(block.includes('分组依据'), '说明内容也要在框内');
@@ -2101,12 +2102,12 @@ test('目录：点了要能跳，所以 href 和 id 必须一一对应', () => {
 test('目录：返回目录的按钮放在每个区标题里，不是区末尾', () => {
   // 一个区可能上千组，放在末尾等于要滚完才看得到，失去意义。
   const html = mod.buildGroupListHtml(fullSectionPayload());
-  const heads = [...html.matchAll(/<h2 class="secsep[^"]*" id="(sec-[a-z0-9]+)">([\s\S]*?)<\/h2>/g)];
-  assert.ok(heads.length >= 5, `应有 5 个区标题，实际 ${heads.length}`);
-  for (const [, id, inner] of heads) {
+  const allHead = [...html.matchAll(/<h2\b[^>]*class="secsep[^"]*"[^>]*>([\s\S]*?)<\/h2>/g)];
+  assert.ok(allHead.length >= 5, `应有 5 个区标题，实际 ${allHead.length}`);
+  for (const [, inner] of allHead) {
     assert.ok(
       inner.includes('backtoc') && inner.includes(`href="#${mod.SIMILAR_TOC_ID}"`),
-      `${id} 的标题里要有返回目录链接`,
+      '每个区标题里要有返回目录链接',
     );
   }
 });
@@ -2191,31 +2192,54 @@ test('精确重复区在零组确认重复时也要渲染', () => {
 
 test('分区说明要和标题包在同一个框里，不能是框外另起一段', () => {
   // 以前标题条是一块、说明是下面另一段，视觉上像两坨不相干的东西。
-  // 现在标题 + 说明共用一个 .secblock，读的人才看得出"这段文字是在解释这个区"。
+  // 全部分区同一结构：整区是 details，summary 只放标题；说明放在其后的 secbody，随整区收起。
   const html = mod.buildGroupListHtml(fullSectionPayload());
-  // 按 secblock 切开：每段都是「一个区的框」，后续内容在下一个 secblock 之前。
-  const chunks = html.split('<div class="secblock">').slice(1);
-  assert.ok(chunks.length >= 4, `至少要覆盖文档/图片/内容相近/精确重复，实际 ${chunks.length}`);
+  const chunks = html.split('<section class="secwrap">').slice(1);
+  assert.ok(chunks.length >= 5, `应覆盖五个区，实际 ${chunks.length}`);
   const findBlock = (needle) => chunks.find((c) => c.includes(needle));
-  // 只有需要解释的区才带说明；「文档重复」本身一目了然，不给说明是对的。
-  const noNeedNote = findBlock('文档重复');
-  assert.ok(noNeedNote, '文档重复区也要有框');
-  assert.ok(!noNeedNote.includes('class="secnote"'), '文档重复不需要说明，别硬凑');
+  assert.ok(/<details[^>]*class="secfold"[^>]*data-sec="doc"/.test(html), '文档重复是可折叠区');
 
-  const imageBlock = findBlock('图片/扫描件');
-  assert.ok(imageBlock, '图片区要有 secblock');
-  assert.ok(imageBlock.includes('class="secnote"'), '说明要在框内');
-  assert.ok(imageBlock.includes('OCR'), 'OCR 说明要在框内');
+  const imageBlock = html.slice(html.indexOf('data-sec="image"'));
+  assert.ok(imageBlock.length > 0, '图片区要有可折叠区');
+  const noteInBody = (block, noteNeedle, firstContentNeedle) => {
+    assert.ok(block.includes(noteNeedle), '说明仍在原区内');
+    const summaryStart = block.indexOf('<summary class="sechead">');
+    const summaryEnd = block.indexOf('</summary>', summaryStart);
+    const bodyStart = block.indexOf('<div class="secbody">', summaryEnd);
+    assert.ok(summaryStart >= 0 && summaryEnd > summaryStart && bodyStart > summaryEnd);
+    const summary = block.slice(summaryStart, summaryEnd);
+    const body = block.slice(bodyStart + '<div class="secbody">'.length).replace(/^\r?\n/, '').trimStart();
+    assert.ok(!summary.includes('secnote') && !summary.includes(noteNeedle), `收起的可点击标题里不能有说明文字 (${noteNeedle})`);
+    assert.ok(body.trimStart().startsWith('<div class="secnote">'), '说明应为展开内容里的第一项');
+    const noteStart = body.indexOf('<div class="secnote">');
+    const noteEnd = body.indexOf('</div>', noteStart + '<div class="secnote">'.length);
+    assert.ok(body.indexOf(noteNeedle) < noteEnd, '说明文本留在说明框内');
+    assert.ok(body.indexOf(firstContentNeedle) > noteStart && body.indexOf(firstContentNeedle) > noteEnd,
+      `说明先于组内容、统计表等 (${noteStart}/${noteEnd}/${body.indexOf(firstContentNeedle)})`);
+    return { summary, body };
+  };
+  assert.ok(/<details[^>]*class="secfold"[^>]*id="sec-image"/.test(html), '图片区要用整区折叠');
+  const blockOf = (id) => html.split('<section class="secwrap">').slice(1)
+    .map((s) => s.slice(s.indexOf('<details'), s.indexOf('</div></details></section>')))
+    .find((s) => s.startsWith(`<details class="secfold" id="${id}"`));
+  const imageFold = blockOf('sec-image');
+  assert.ok(imageFold, '图片折叠区应能定位');
+  noteInBody(imageFold, 'OCR 取文本', 'class="dupgroup"');
 
-  const nearBlock = findBlock('内容相近但字节不同');
-  assert.ok(nearBlock, '内容相近区要有 secblock');
-  assert.ok(nearBlock.includes('class="secnote"'), '说明要在框内');
-  assert.ok(nearBlock.includes('causelist'), '两种成因的列表也要在框内');
+  const nearBlock = blockOf('sec-near');
+  assert.ok(nearBlock && nearBlock.startsWith('<details class="secfold"'), '内容相近区要有可折叠外层');
+  assert.ok(nearBlock.includes('causelist'), '两种成因的列表仍保留');
+  noteInBody(nearBlock, '这些组不算重复', 'id="near-1"');
 
-  const md5Block = findBlock('精确重复');
-  assert.ok(md5Block, '精确重复区要有 secblock');
-  assert.ok(md5Block.includes('class="secnote"'), '说明要在框内');
-  assert.ok(md5Block.includes('没有完成解析'), '解释要在框内');
+  const md5Block = blockOf('sec-md5');
+  assert.ok(md5Block && md5Block.startsWith('<details class="secfold"'), '精确重复区要有可折叠外层');
+  noteInBody(md5Block, '没有完成解析', 'id="md5-1"');
+
+  const pendingBlock = blockOf('sec-notcompared');
+  assert.ok(pendingBlock && pendingBlock.startsWith('<details class="secfold"'), '未完成解析区要有可折叠外层');
+  noteInBody(pendingBlock, '这些文档<b>没有完成解析', 'class="stattable"');
+  assert.ok(!pendingBlock.slice(0, pendingBlock.indexOf('</summary>')).includes('class="secnote"'), '未完成解析说明不能留在折叠标题内');
+  assert.ok(pendingBlock.includes('未生成内容摘要'), '未完成解析区的统计表仍在外层折叠区内');
 
   // 框外的独立 note 不能重复出现同样的说明（否则就是两处都渲染了）
   assert.strictEqual(
@@ -2223,6 +2247,119 @@ test('分区说明要和标题包在同一个框里，不能是框外另起一�
     1,
     '说明只该出现一次，不能既在框内又在框外',
   );
+});
+
+test('整区折叠：文档/图片区各自包住整组列表，标题与每组仍可独立折叠', () => {
+  const payload = fullSectionPayload();
+  payload.document_group_count = 1;
+  payload.image_group_count = 2;
+  const imageGroup = payload.groups.splice(1, 1)[0];
+  delete imageGroup.group_no;
+  delete imageGroup.section;
+  payload.groups.push(imageGroup);
+  imageGroup.group_no = 3;
+  imageGroup.size = 3;
+  payload.groups.push({ ...imageGroup, group_no: 0,
+    members: [{ doc_id: 100, doc_name: 'scan2.pdf', topic_id: 3, topic_name: '甲' }, { doc_id: 101, doc_name: 'scan3.pdf', topic_id: 3, topic_name: '甲' }],
+  });
+  const html = mod.buildGroupListHtml(payload);
+  const style = html.match(/<style[^>]*>[\s\S]*?<\/style>/)[0];
+  assert.ok(style.includes('details.secfold>summary.sechead') && style.includes('summary.sechead::-webkit-details-marker'),
+    '折叠标题要用整行 summary，并隐藏浏览器自带的折叠标记');
+  assert.ok(style.includes('details.secfold[open]>summary.sechead') && html.includes('<div class="secbody">'),
+    '展开和收起靠外层 details 的 open 状态，区标题单独放在可点击的 summary 里');
+  for (const kind of ['doc', 'image']) {
+    const start = html.indexOf(`<details class="secfold" id="sec-${kind}"`);
+    assert.ok(start > 0, `缺少整区折叠框 sec-${kind}`);
+    assert.ok(!/^<details[^>]*\bopen\b/.test(html.slice(start)), '整区应默认收起');
+    const mark = '<div class="secbody">';
+    const bodyStart = html.indexOf(mark, start) + mark.length;
+    const end = html.indexOf('</div></details></section>', bodyStart);
+    assert.ok(bodyStart > start && end > bodyStart, '外层应包住该区全部组，直到下一 section 才闭合');
+    const body = html.slice(bodyStart, end);
+    const groups = [...body.matchAll(/<details class="dupgroup" id="([^"]+)">/g)];
+    assert.ok(groups.length > 0, '标题下应实际有组，而不是空 container');
+    assert.ok(!/<details[^>]*\bopen\b/.test(body), '内区每组仍默认收起');
+    assert.ok(body.includes('</details>'), '每组应可单独展开');
+    assert.strictEqual((body.match(/<details class="dupgroup"/g) || []).length, (body.match(/<\/details>/g) || []).length,
+      '区内容区中每组仅闭合自身，不提前闭合外层');
+    assert.ok(body.replace(/<details class="dupgroup"[^>]*>[\s\S]*?<\/table>[\s\S]*?<\/details>/g, '')
+      .replace(/<div class="secnote">[\s\S]*?<\/div>/g, '').replace(/\s/g, '') === '',
+      '区里除说明与第 1 组、第 2 组等组块外不应出现渲染漏掉的其它内容');
+  }
+  assert.ok(html.indexOf('<details class="secfold" id="sec-doc"') < html.indexOf('<details class="secfold" id="sec-image"'), '文档和图片分区顺序');
+  assert.strictEqual((html.match(/id="sec-image"/g) || []).length, 2, '目录与标题锚点指向同区');
+});
+
+const scoringReportFixture = () => {
+  const records = [];
+  const md5s = new Map();
+  // 用真实扫描的同组文档名和小文件大小构造同质嫌疑；其他情况由 md5 确证。
+  const specs = [
+    { id: 1, topic: 7, size: 2, homogeneous: false, images: 0, md5: 'confirmed' },
+    { id: 10, topic: 9, size: 5, homogeneous: true, images: 0, md5: 'confirmed' },
+    { id: 20, topic: 8, size: 3, homogeneous: true, images: 0, md5: 'confirmed' },
+    { id: 30, topic: 7, size: 2, homogeneous: false, images: 0, md5: null },
+    { id: 40, topic: 8, size: 4, homogeneous: false, images: 4, md5: 'confirmed' },
+    { id: 50, topic: 9, size: 2, homogeneous: false, images: 2, md5: 'confirmed' },
+    { id: 60, topic: 7, size: 3, homogeneous: false, images: 3, md5: 'confirmed' },
+    { id: 70, topic: 8, size: 2, homogeneous: true, images: 2, md5: 'confirmed' },
+  ];
+  for (const spec of specs) {
+    // 两两相似阈值是 3；同组命中全部满足阈值，md5 在组内相同、跨组不同。
+    const exact = new Map([[1, '75552'], [10, 'b555e'], [20, '155540'], [30, '265573'], [40, '38556d'], [50, '4c5519'], [60, '9255c7'], [70, '1215474']]).get(spec.id).padStart(16, '0');
+    for (let i = 1; i <= spec.size; i += 1) {
+      const id = spec.id + i;
+      const name = spec.homogeneous ? `短文${'甲乙丙丁戊'[i - 1]}.txt` : (spec.images >= i ? `${spec.id}.png` : `文档${spec.id}.docx`);
+      records.push({
+        doc_id: id, topic_id: spec.topic, doc_name: name, path: name,
+        simhash: exact, file_size: spec.homogeneous ? (i % 2 ? 65 : 70) : 4096, modified: null,
+        doc_md5: spec.md5 === 'confirmed' ? `${spec.id.toString(16).padStart(8, '0')}`.repeat(4) : null,
+      });
+      if (spec.md5 === 'drop') md5s.set(id, `${id.toString(16).padStart(8, '0')}`.repeat(4));
+    }
+  }
+  const resolve = (url) => {
+    const u = String(url);
+    if (u.includes('meta_field_query')) return { total: records.length, records: records.map((r) => ({ ...r, doc_md5: undefined })) };
+    if (u.includes('/doc/list/pagination')) return { total: records.length, list: records.map((r) => ({
+      id: r.doc_id, topic_id: r.topic_id, path: r.path, ext: { file_md5: r.doc_md5 || md5s.get(r.doc_id) },
+    })) };
+    if (u.includes('/doc/read?')) return { chunks: [{ chunk_id: 0, content: '正文', html_content: '<p>正文</p>', children: [] }] };
+    return { id: 7, name: '测试主题' };
+  };
+  return {
+    resolve,
+    fakeFetch: async (url) => ({ ok: true, status: 200, json: async () => ({ success: true, data: resolve(url) }) }),
+  };
+};
+
+test('报告排序与编号：文档/图片各区独立排序，同置信度不跨区混排，md5 升级不改变组内文档顺序', async () => {
+  const fixture = scoringReportFixture();
+  // 用扫描接口返回的不同主题数据顺序，验证独立排序和编号产生的结果。
+  const rawGroups = mod.groupBySimhash(fixture.resolve('meta_field_query').records, 3);
+  assert.deepStrictEqual(rawGroups.map((g) => [g.members[0].doc_id, g.size, g.dup_confidence]), [
+    [41, 4, 'high'], [61, 3, 'high'], [2, 2, 'high'], [31, 2, 'high'], [51, 2, 'high'],
+    [11, 5, 'homogeneous'], [21, 3, 'homogeneous'], [71, 2, 'homogeneous'],
+  ]);
+  const result = await withFakeFetch(fixture.fakeFetch, () => mod.runSimilarScan(CONFIG, { topicIds: [7] }));
+  const groups = result.groups;
+  assert.deepStrictEqual(groups.map((g) => [g.members[0].doc_id, g.dup_confidence]), [
+    [2, 'confirmed'], [31, 'high'], [11, 'homogeneous'], [21, 'homogeneous'], [71, 'homogeneous'],
+    [41, 'confirmed'], [61, 'confirmed'], [51, 'confirmed'],
+  ]);
+  assert.strictEqual(result.excluded_by_md5.group_count, 0);
+  assert.deepStrictEqual(groups.filter((g) => g.section === 'doc').map((g) => g.group_no), [1, 2, 3, 4, 5]);
+  assert.deepStrictEqual(groups.filter((g) => g.section === 'image').map((g) => g.group_no), [1, 2, 3]);
+  for (const g of groups) {
+    assert.deepStrictEqual(g.members.map((m) => m.doc_id), Array.from({ length: g.size }, (_, i) => g.members[0].doc_id + i));
+  }
+  const html = result.report.html;
+  const mainPart = html.split('<section class="secwrap">').slice(1, 3).map((s) => s.split('</section>')[0]).join('\n');
+  assert.deepStrictEqual([...mainPart.matchAll(/<details class="dupgroup" id="([^"]+)">/g)].map((m) => m[1]),
+    ['dup-1', 'dup-2', 'dup-3', 'dup-4', 'dup-5', 'dup-img-1', 'dup-img-2', 'dup-img-3'],
+    'md5 分析不会按大小重排，排序独立且锚点不撞车');
+  assert.ok(result.report.path && result.report.path.startsWith(path.join(require('node:os').tmpdir(), 'dsh-docchain-similar')));
 });
 
 test('检测结论里的说明不能漏出字面 ** 星号', () => {  // notes 是 Markdown 风格文案（含 **加粗**），HTML 里必须转成标签，
@@ -2241,4 +2378,84 @@ test('检测结论里的说明不能漏出字面 ** 星号', () => {  // notes �
   const html = mod.buildGroupListHtml(payload);
   assert.strictEqual((html.match(/\*\*/g) || []).length, 0, '页面上不该出现字面 **');
   assert.ok(html.includes('<b>'), '加粗要渲染成标签');
+});
+
+// ---------------------------------------------------------------- 文档正文弹层
+
+/** 给 samplePayload 塞一份 doc_contents/doc_images（成员 id 是 1/2/3/10/11）。 */
+const withDocContents = (payload) => ({
+  ...payload,
+  doc_contents: {
+    '1': { ok: true, blocks: [{ type: 'text', text: '第一篇正文内容' }] },
+    '2': { ok: true, blocks: [{ type: 'text', text: '第二篇正文内容' }] },
+    '3': { ok: true, blocks: [{ type: 'text', text: '第三篇正文内容' }] },
+  },
+  doc_images: {},
+});
+
+test('doclink：有正文的成员名字变成可点链接，且模板齐全', () => {
+  const payload = withDocContents(samplePayload());
+  const html = mod.buildGroupListHtml(payload);
+  assert.ok(html.includes('class="doclink"'), '成员名要带 doclink');
+  assert.ok(html.includes('class="doctpl" data-doc="1"'), '要有 1 的正文模板');
+  assert.ok(html.includes('id="docDlg"'), '要有弹层外壳');
+  // 每个 doclink 的 data-doc 都要有对应模板
+  const targets = [...html.matchAll(/<a class="doclink"[^>]*data-doc="(\d+)"/g)].map((m) => m[1]);
+  const tpls = new Set([...html.matchAll(/<div class="doctpl" data-doc="(\d+)"/g)].map((m) => m[1]));
+  for (const id of targets) assert.ok(tpls.has(id), `data-doc ${id} 必须对应到模板`);
+});
+
+test('doclink：没有正文的文档仍显示为纯文本，不生成死链', () => {
+  const payload = samplePayload();
+  // 不给 doc_contents → 没有可点的内容
+  const html = mod.buildGroupListHtml(payload);
+  assert.ok(!html.includes('class="doclink"'), '没有正文可看时不该有 doclink');
+});
+
+test('doclink：md5 相同的成员只嵌一篇正文，都指向同一篇', () => {
+  const payload = {
+    ...withDocContents(samplePayload()),
+    doc_contents: { '1': { ok: true, blocks: [{ type: 'text', text: '第一篇正文内容' }] } },
+    // 两个成员同一个 md5 子组
+    groups: [{
+      group_no: 1, size: 2, group_type: 'pairwise', dup_confidence: 'confirmed',
+      hamming_range: { min: 0, max: 0 }, pair_count: 1, possible_pair_count: 1, pair_coverage: 1,
+      md5_stats: { known: 2, unknown: 0, distinct: 1, sizes: [2] },
+      md5_uniform: true,
+      members: [
+        { doc_id: 1, doc_name: 'a.docx', topic_id: 1, md5: 'a'.repeat(32), md5_sub: 1 },
+        { doc_id: 2, doc_name: 'b.docx', topic_id: 1, md5: 'a'.repeat(32), md5_sub: 1 },
+      ],
+    }],
+  };
+  const html = mod.buildGroupListHtml(payload);
+  // 只嵌 1 的模板；2 的链接仍指向 1
+  assert.ok(html.includes('class="doctpl" data-doc="1"'));
+  assert.ok(!html.includes('class="doctpl" data-doc="2"'), '同一 md5 的 2 不应再嵌一份');
+  assert.ok(/data-doc="1"[^>]*>b\.docx/.test(html), 'b.docx 的链接要指向代表 1');
+});
+
+test('弹层脚本：语法可解析，点击 doclink 能打开弹层', () => {
+  const payload = withDocContents(samplePayload());
+  const html = mod.buildGroupListHtml(payload);
+  const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+  const dialogScript = scripts.find((s) => s.includes('docDlg'));
+  assert.ok(dialogScript, '报告里要有弹层脚本');
+  // 能编译即语法合法
+  // eslint-disable-next-line no-new-func
+  new Function(dialogScript);
+  assert.ok(dialogScript.includes('classList.add("open")'), '要点开后加 open');
+  assert.ok(dialogScript.includes('Escape'), 'ESC 能关');
+  assert.ok(dialogScript.includes('docDlgClose'), '关闭按钮存在');
+});
+
+test('md5LeaderMap：同 md5 归到最小 doc_id，无 md5 各自为代表', () => {
+  const map = mod.md5LeaderMap([
+    { doc_id: 5, md5: 'aaa' },
+    { doc_id: 3, md5: 'aaa' },
+    { doc_id: 9, md5: null },
+  ]);
+  assert.strictEqual(map.get(5), 3);
+  assert.strictEqual(map.get(3), 3);
+  assert.strictEqual(map.get(9), 9);
 });
