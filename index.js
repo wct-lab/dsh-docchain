@@ -43,6 +43,8 @@ import os from "node:os";
 import path from "node:path";
 import z from "@deepseek-ai/schemastery";
 import { registerDocchainTools } from "./lib/tools/docchain.js";
+import { builtinRules, SENSITIVE_CATEGORY_META } from "./lib/data/sensitive-words.js";
+import { PII_TYPES } from "./lib/tools/sensitive.js";
 import { registerKgTools } from "./lib/tools/kg.js";
 
 const PROVIDER_NAME = "dsh-docchain";
@@ -51,6 +53,9 @@ const SKILL_RANK = 450;
 
 /** Same-origin route the configuration page calls to list an environment's topics. */
 export const TOPIC_ROUTE = "/plugin/dsh-docchain/topics";
+
+/** Same-origin route the configuration page calls to list the built-in sensitive-word catalog. */
+export const SENSITIVE_CATALOG_ROUTE = "/plugin/dsh-docchain/sensitive-catalog";
 /** Topics per page on that route. */
 const TOPIC_PAGE_SIZE = 20;
 /** Hard cap on page size, so one request cannot ask for an entire 2 500-topic list. */
@@ -197,11 +202,17 @@ export const Config = z.object({
     .string()
     .volatile()
     .description("Neo4j 连接地址（Bolt），如 neo4j://<host>:17687；保留供将来直连工具复用（当前无工具使用）"),
-  docchain_sensitive_extra_words: z
+  docchain_sensitive_words: z
     .string()
     .volatile()
     .description(
-      "临时追加的敏感词（逗号分隔），每项可写成「类别:词」（如 涉密文档:渠道返点表），不写类别按语义线索处理；与内置词库合并，不改动插件自带的词表",
+      "自定义敏感词（一行一个）。填写后只按这些词检测，整表覆盖内置词库（内置词库、语义线索、PII 正则全部不参与）；留空则使用内置词库。填词即可，不需要写类别",
+    ),
+  docchain_sensitive_pii_types: z
+    .string()
+    .volatile()
+    .description(
+      "勾选的内置号码类型（逗号分隔，如 手机号,身份证）。仅在填写了自定义敏感词时生效：勾选了就扫这些类型，没勾就不扫。不填表示不扫任何号码类型",
     ),
   docchain_sensitive_ignore_case: z
     .string()
@@ -363,6 +374,39 @@ function sendJson(res, status, body) {
     "cache-control": "no-store",
   });
   res.end(JSON.stringify(body));
+}
+
+/**
+ * Answer the built-in sensitive-word catalog: the 36 words grouped by
+ * category plus the 11 PII types, for the configuration page's checkboxes.
+ * Static data (no network, no credentials), so it needs no per-request work.
+ */
+/** 内置敏感词目录：按类别分组，供配置页勾选面板渲染。 */
+export function builtinSensitiveCatalog() {
+  const grouped = {};
+  for (const rule of builtinRules()) {
+    if (!grouped[rule.category]) grouped[rule.category] = [];
+    grouped[rule.category].push(rule.word);
+  }
+  return Object.keys(grouped).map((category) => ({
+    category,
+    label: SENSITIVE_CATEGORY_META[category]?.label || category,
+    words: grouped[category],
+  }));
+}
+
+/** 内置号码（PII）类型清单。 */
+export function sensitivePiiTypes() {
+  return Array.isArray(PII_TYPES) ? [...PII_TYPES] : [];
+}
+function createSensitiveCatalogHandler() {
+  return (req, res) => {
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      sendJson(res, 405, { ok: false, error: "METHOD_NOT_ALLOWED" });
+      return;
+    }
+    sendJson(res, 200, { ok: true, words: builtinSensitiveCatalog(), piiTypes: sensitivePiiTypes() });
+  };
 }
 
 /**
@@ -628,8 +672,10 @@ async function materializeServiceConfig(ctx, config) {
   // Sensitive-word scan settings travel with the projection too, so a CLI run
   // sees the same rule library the tool uses instead of silently falling back
   // to the built-in word list.
-  const sensitiveExtraWords = readField(config, "docchain_sensitive_extra_words");
-  if (sensitiveExtraWords) next.docchain_sensitive_extra_words = sensitiveExtraWords;
+  const sensitiveWords = readField(config, "docchain_sensitive_words");
+  if (sensitiveWords) next.docchain_sensitive_words = sensitiveWords;
+  const sensitivePiiTypes = readField(config, "docchain_sensitive_pii_types");
+  if (sensitivePiiTypes) next.docchain_sensitive_pii_types = sensitivePiiTypes;
   const sensitiveIgnoreCase = readField(config, "docchain_sensitive_ignore_case");
   if (sensitiveIgnoreCase) next.docchain_sensitive_ignore_case = sensitiveIgnoreCase;
   const rendered = `${JSON.stringify(next, null, 2)}\n`;
@@ -686,9 +732,14 @@ async function resolveToolServiceConfig(ctx, config) {
     // Sensitive-word scan: the word list is built into the plugin, so only the
     // optional extra words and the case/width folding switch are configurable.
     // Read fresh on every call, so an edit reaches the next call without a restart.
-    sensitive_extra_words: readField(config, "docchain_sensitive_extra_words")
-      .split(",")
+    // 词之间用逗号/顿号/分号/换行分隔（配置页按横向逗号写；也兼容旧的一行一个）。
+    sensitive_words: readField(config, "docchain_sensitive_words")
+      .split(/[\r\n,，、;；]+/)
       .map((word) => word.trim())
+      .filter(Boolean),
+    sensitive_pii_types: readField(config, "docchain_sensitive_pii_types")
+      .split(/[\r\n,，]+/)
+      .map((t) => t.trim())
       .filter(Boolean),
     sensitive_ignore_case: readField(config, "docchain_sensitive_ignore_case").toLowerCase() !== "off",
     neo4j: {
@@ -931,6 +982,18 @@ export function apply(ctx, config) {
         return () => {};
       }
     }, "dsh-docchain: topic list route");
+    scope.effect(() => {
+      try {
+        return scope.webServer.register({
+          kind: "exact",
+          path: SENSITIVE_CATALOG_ROUTE,
+          handler: createSensitiveCatalogHandler(),
+        });
+      } catch (error) {
+        scope.logger?.warn?.(`dsh-docchain: cannot register ${SENSITIVE_CATALOG_ROUTE}: ${error?.message ?? error}`);
+        return () => {};
+      }
+    }, "dsh-docchain: sensitive catalog route");
     scope.effect(() => {
       try {
         return scope.systemPrompt.section({

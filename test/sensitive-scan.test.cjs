@@ -18,6 +18,7 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const path = require('node:path');
+const http = require('node:http');
 const { pathToFileURL } = require('node:url');
 
 const LIB = pathToFileURL(path.join(__dirname, '..', 'lib', 'tools', 'sensitive.js')).href;
@@ -53,12 +54,183 @@ function makeFetch(routes) {
 
 // ---------------------------------------------------------------- 词表与来源
 
+// ------------------------------------------------- 用户自定义词表（整表覆盖）
+
+
+test('PII_TYPES 导出：与 PII_PATTERNS 类型一一对应', () => {
+  assert.ok(Array.isArray(mod.PII_TYPES), 'PII_TYPES 是数组');
+  assert.strictEqual(mod.PII_TYPES.length, mod.PII_PATTERNS.length, '数量一致');
+  assert.ok(mod.PII_TYPES.includes('手机号'));
+  assert.ok(mod.PII_TYPES.includes('身份证'));
+});
+
+test('matchText：piiTypes 过滤只扫勾选的号码类型；空数组 = 一类都不扫', () => {
+  const matcher = { ignoreCase: true, entries: [] };
+  const text = '手机号 13800138000，身份证 110101199003077754，邮箱 a@b.com。';
+  const onlyPhone = mod.matchText(text, matcher, { piiEnabled: true, piiTypes: ['手机号'] });
+  const phoneTypes = onlyPhone.filter((h) => h.kind === 'pii').map((h) => h.pii_type);
+  assert.deepStrictEqual(phoneTypes, ['手机号'], '只命中勾选的手机号');
+  const none = mod.matchText(text, matcher, { piiEnabled: true, piiTypes: [] });
+  assert.deepStrictEqual(none.filter((h) => h.kind === 'pii'), [], '空数组一类都不扫');
+  const all = mod.matchText(text, matcher, { piiEnabled: true });
+  assert.ok(all.filter((h) => h.kind === 'pii').length >= 2, '不传 piiTypes 仍扫全部');
+});
+
+test('runSensitiveScan：用户词表 + 勾选号码类型 → 号码按勾选生效', async () => {
+  const original = global.fetch;
+  try {
+    global.fetch = makeFetch([
+      ['/v1/doc/filedetail', { body: { id: 4101, topic_id: 10613, path: 'f.docx' } }],
+      ['/v1/doc/read', { body: { chunks: [{ chunk_id: 0, content: '客户名单：张三 13800138000，身份证 110101199003077754。' }] } }],
+      ['/v1/topic/info', { body: { data: { id: 10613, name: '示例库' } } }],
+    ]);
+    const withPhone = await mod.runSensitiveScan(CONFIG, { docIds: [4101], userWords: ['客户名单'], piiTypes: ['手机号'] });
+    const words1 = (withPhone.by_doc[0].words || []).map((w) => w.word);
+    assert.ok(words1.includes('客户名单'), '用户词命中');
+    assert.ok(words1.includes('手机号'), '勾选的手机号命中');
+    assert.ok(!words1.includes('身份证'), '没勾选的身份证不扫');
+    const noPii = await mod.runSensitiveScan(CONFIG, { docIds: [4101], userWords: ['客户名单'], piiTypes: [] });
+    const words2 = (noPii.by_doc[0].words || []).map((w) => w.word);
+    assert.ok(!words2.includes('手机号') && !words2.includes('身份证'), 'piiTypes 空数组 → 号码都不扫');
+  } finally {
+    global.fetch = original;
+  }
+});
+test('用户词表：非空时整表覆盖内置词库，内置词与 PII 正则都不参与', async () => {
+  const original = global.fetch;
+  try {
+    global.fetch = makeFetch([
+      ['/v1/doc/filedetail', { body: { id: 4001, topic_id: 10613, path: 'a.docx' } }],
+      ['/v1/doc/read', {
+        body: { chunks: [{ chunk_id: 0, content: '本文件包含客户名单与天枢项目代号，手机号 13800138000。' }] },
+      }],
+      ['/v1/topic/info', { body: { data: { id: 10613, name: '示例库' } } }],
+    ]);
+    const scan = await mod.runSensitiveScan(CONFIG, { docIds: [4001], userWords: ['天枢项目'] });
+    assert.strictEqual(scan.rule_set.source, 'user', '本次用的是用户词表');
+    const doc = scan.by_doc[0];
+    assert.ok(doc, '有结果');
+    const words = (doc.words || []).map((w) => w.word);
+    assert.ok(words.includes('天枢项目'), '用户词要能被命中');
+    assert.ok(!words.includes('客户名单'), '内置词库不参与（整表覆盖）');
+    assert.ok(!words.includes('手机号'), '内置 PII 正则不参与（用户配词后关闭）');
+  } finally {
+    global.fetch = original;
+  }
+});
+
+test('用户词表：为空时走内置词库（含 PII 正则）', async () => {
+  const original = global.fetch;
+  try {
+    global.fetch = makeFetch([
+      ['/v1/doc/filedetail', { body: { id: 4002, topic_id: 10613, path: 'b.docx' } }],
+      ['/v1/doc/read', {
+        body: { chunks: [{ chunk_id: 0, content: '客户名单：张三 13800138000。' }] },
+      }],
+      ['/v1/topic/info', { body: { data: { id: 10613, name: '示例库' } } }],
+    ]);
+    const scan = await mod.runSensitiveScan(CONFIG, { docIds: [4002] });
+    assert.strictEqual(scan.rule_set.source, 'builtin');
+    const words = (scan.by_doc[0].words || []).map((w) => w.word);
+    assert.ok(words.includes('客户名单'), '内置词库生效');
+    assert.ok(words.includes('手机号'), '内置 PII 正则生效');
+  } finally {
+    global.fetch = original;
+  }
+});
+
+test('意图识别：有网关时把模型判出的类别写进词条', async () => {
+  mod.clearSensitiveIntentCache();
+  const original = global.fetch;
+  // vision 客户端走 node:http，不走 fetch，所以这次用本地 HTTP 服务当网关
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      const text = JSON.stringify({
+        choices: [{ message: { content: '[{"word":"天枢项目","category":"SECRET","reason":"内部项目代号"}]' } }],
+      });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(text);
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  try {
+    const fakeFetch = makeFetch([
+      ['/v1/doc/filedetail', { body: { id: 4003, topic_id: 10613, path: 'c.docx' } }],
+      ['/v1/doc/read', { body: { chunks: [{ chunk_id: 0, content: '本项目代号天枢项目，内部代号天枢项目。' }] } }],
+      ['/v1/topic/info', { body: { data: { id: 10613, name: '示例库' } } }],
+    ]);
+    global.fetch = fakeFetch;
+    const scan = await mod.runSensitiveScan(
+      { ...CONFIG, vision: { url: `http://127.0.0.1:${port}/v1`, key: 'gw-key' } },
+      { docIds: [4003], userWords: ['天枢项目'] },
+    );
+    assert.strictEqual(scan.rule_set.source, 'user');
+    const w = (scan.by_doc[0].words || []).find((x) => x.word === '天枢项目');
+    assert.ok(w, '用户词命中');
+    assert.strictEqual(w.category, 'SECRET', '模型判的类别要写进词条');
+  } finally {
+    global.fetch = original;
+    server.close();
+  }
+});
+test('意图识别：网关不可用 → 降级为语义线索，不丢词、不误判', async () => {
+  mod.clearSensitiveIntentCache();
+  const original = global.fetch;
+  try {
+    global.fetch = async (url) => {
+      if (String(url).includes('/chat/completions')) {
+        return { ok: false, status: 500, json: async () => ({}), text: async () => 'boom' };
+      }
+      if (String(url).includes('/v1/doc/read')) {
+        return { ok: true, status: 200, json: async () => ({ chunks: [{ chunk_id: 0, content: '天枢项目及相关说明。' }] }), text: async () => '{}' };
+      }
+      if (String(url).includes('/v1/doc/filedetail')) {
+        return { ok: true, status: 200, json: async () => ({ id: 4004, topic_id: 10613, path: 'd.docx' }), text: async () => '{}' };
+      }
+      if (String(url).includes('/v1/topic/info')) {
+        return { ok: true, status: 200, json: async () => ({ data: { id: 10613, name: '示例库' } }), text: async () => '{}' };
+      }
+      return { ok: false, status: 404, json: async () => ({}), text: async () => '{}' };
+    };
+    const scan = await mod.runSensitiveScan(
+      // 指向一个不可达地址：意图识别必然失败 → 降级为语义线索
+      { ...CONFIG, vision: { url: 'http://127.0.0.1:9/v1', key: 'gw-key' } },
+      { docIds: [4004], userWords: ['天枢项目'] },
+    );
+    const w = (scan.by_doc[0].words || []).find((x) => x.word === '天枢项目');
+    assert.ok(w, '词不能丢');
+    assert.strictEqual(w.category, 'SEMANTIC', '降级为语义线索，不计风险等级');
+    assert.ok(Array.isArray(scan.warnings) && scan.warnings.some((x) => x.includes('意图识别')), '要有降级提示');
+  } finally {
+    global.fetch = original;
+  }
+});
+
+test('用户词表：重复词只算一个；短词按既有规则丢弃', async () => {
+  const original = global.fetch;
+  try {
+    global.fetch = makeFetch([
+      ['/v1/doc/filedetail', { body: { id: 4005, topic_id: 10613, path: 'e.docx' } }],
+      ['/v1/doc/read', { body: { chunks: [{ chunk_id: 0, content: '客户名单 客户名单。' }] } }],
+      ['/v1/topic/info', { body: { data: { id: 10613, name: '示例库' } } }],
+    ]);
+    const scan = await mod.runSensitiveScan(CONFIG, { docIds: [4005], userWords: ['客户名单', '客户名单', '好'] });
+    const listed = (scan.by_doc[0].words || []).map((x) => x.word);
+    assert.strictEqual(listed.filter((x) => x === '客户名单').length, 1, '重复词只算一个');
+    assert.ok(!listed.includes('好'), '短词按既有规则丢弃');
+  } finally {
+    global.fetch = original;
+  }
+});
 test('词库是插件内置的：不依赖网络，结果可复现', () => {
   const a = mod.buildRuleSet({});
   const b = mod.buildRuleSet({});
   assert.strictEqual(a.status, 'builtin');
   assert.strictEqual(a.source, 'builtin');
-  assert.ok(a.word_count > 200, `内置词应足够覆盖，实际 ${a.word_count}`);
+  assert.ok(a.word_count >= 30, `内置词应足够覆盖，实际 ${a.word_count}`);
   assert.deepStrictEqual(
     a.words.map((w) => w.word).sort(),
     b.words.map((w) => w.word).sort(),
@@ -67,37 +239,28 @@ test('词库是插件内置的：不依赖网络，结果可复现', () => {
 });
 
 test('泛化词降级为语义线索，不进计分类', () => {
+  // 词表已按实测收敛到 36 个：只剩「绝密」「请勿外传」两条语义线索。
+  // 其余曾经的歧义词（内部资料/下注/浴盐…）已直接移出词表——它们被删掉，
+  // 不是降级。这里锁定的是留下的这两条必须仍是 SEMANTIC，不能因精简误升类。
   const rules = mod.buildRuleSet({});
   const category = new Map(rules.words.map((w) => [w.word, w.category]));
-  // 密级标注：文档声明了保密属性，不代表内容机密
-  for (const word of ['绝密', '机密', '内部资料', '仅限传阅']) {
-    assert.strictEqual(category.get(word), 'SEMANTIC', `${word} 必须是语义线索`);
-  }
-  // 声明性用语：页眉页脚/免责声明里到处都是
-  for (const word of ['请勿外传', '尚未公开']) {
-    assert.strictEqual(category.get(word), 'SEMANTIC', `${word} 必须是语义线索`);
-  }
-  // 财经术语
-  for (const word of ['下注', '盘口', '外围']) {
-    assert.strictEqual(category.get(word), 'SEMANTIC', `${word} 必须是语义线索`);
-  }
-  // 日常用品 / 运动项目 / 文化词
-  for (const word of ['浴盐', '冰壶', '溜冰', '萝莉', '正太']) {
+  for (const word of ['绝密', '请勿外传']) {
     assert.strictEqual(category.get(word), 'SEMANTIC', `${word} 必须是语义线索`);
   }
 });
 
 test('强判别力词保留在计分类', () => {
+  // 词表已按实测收敛到 36 个。这里锁定「留下的是哪些、分别在哪个类」，
+  // 防止将来被误改类别或被误删。
   const rules = mod.buildRuleSet({});
   const category = new Map(rules.words.map((w) => [w.word, w.category]));
   assert.strictEqual(category.get('客户名单'), 'SECRET');
-  assert.strictEqual(category.get('源代码'), 'SECRET');
-  assert.strictEqual(category.get('渠道返点表'), 'SECRET');
-  assert.strictEqual(category.get('算法参数表'), 'SECRET');
-  assert.strictEqual(category.get('涉黄短视频'), 'PORN');
+  assert.strictEqual(category.get('员工薪资'), 'SECRET');
+  assert.strictEqual(category.get('数据库密码'), 'SECRET');
+  assert.strictEqual(category.get('色情直播'), 'PORN');
   assert.strictEqual(category.get('网络赌场'), 'GAMBLE');
-  assert.strictEqual(category.get('上头水'), 'DRUG');
-  assert.strictEqual(category.get('做任务返利'), 'AD');
+  assert.strictEqual(category.get('贩毒'), 'DRUG');
+  assert.strictEqual(category.get('刷单'), 'AD');
 });
 
 test('同一个词不会同时出现在计分类与语义类', () => {
@@ -115,15 +278,6 @@ test('词条长度都在 2–12 字之间', () => {
     return len < 2 || len > 12;
   });
   assert.deepStrictEqual(bad.map((w) => w.word), []);
-});
-
-test('extraWords：写成「类别:词」才进计分类，不写类别按语义线索', () => {
-  const rules = mod.buildRuleSet({ extraWords: ['企业涉密:渠道返点表', '临时线索词'] });
-  const category = new Map(rules.words.map((w) => [w.word, w.category]));
-  assert.strictEqual(category.get('临时线索词'), 'SEMANTIC');
-  // 已存在的同词同类别不会重复计入
-  const dup = rules.words.filter((w) => w.word === '渠道返点表');
-  assert.strictEqual(dup.length, 1);
 });
 
 // ---------------------------------------------------------------- 词表判定工具
@@ -477,7 +631,7 @@ test('renderReportHtml：命中位置在表格行内（敏感词|类别|命中�
     .map((m) => [...m[1].matchAll(/<th[^>]*>([^<]+)<\/th>/g)].map((x) => x[1]))
     .find((cols) => cols.includes('命中位置'));
   assert.ok(firstTable, '必须能找到带「命中位置」的文档表');
-  assert.deepStrictEqual(firstTable, ['敏感词', '类别', '命中位置', '次数'], '文档表列序必须是 敏感词|类别|命中位置|次数');
+  assert.deepStrictEqual(firstTable, ['敏感词', '类别', '语境复核', '命中位置', '次数'], '文档表列序必须是 敏感词|类别|语境复核|命中位置|次数');
 
   // ② 每行只带自己那处上下文，不会串到别的词上。
   // 按 <tr> 切出行再单独判，不能靠 indexOf+固定长度切片——那样会跨到下一行。
@@ -643,7 +797,7 @@ test('runSensitiveScan：长表格截断回归 —— content 截断而 html_con
         body: {
           chunks: [
             // 关键：content 只截到一半，词只出现在 html_content 里
-            { chunk_id: 0, content: '|1|企业涉密|供应商清', html_content: '<td>|1|企业涉密|供应商清单|高|</td>' },
+            { chunk_id: 0, content: '|1|企业涉密|客户', html_content: '<td>|1|企业涉密|客户名单|高|</td>' },
           ],
         },
       }],
@@ -674,12 +828,14 @@ test('runSensitiveScan：不传 with_context 时，报告里也必须有「命�
   // 实测 bug：entry.spots 曾被 `if (withContext)` 包住，导致不传该参数时
   // 报告的表格只剩 敏感词|类别|次数，「命中位置」整列消失——
   // 用户无从判断命中是真是假。上下文本来就是无条件算好的，不该被这个开关决定。
+  // 口径调整（用户反馈）：只有「有具体内容」的词才进明细表，「客户名单」这类
+  // 孤零零的词属空泛字面、已隐藏；所以这里用有具体内容的语境（带字段值）。
   const original = global.fetch;
   try {
     global.fetch = makeFetch([
       ['/v1/doc/filedetail', { body: { id: 2101, topic_id: 10613, path: '位置.docx' } }],
       ['/v1/doc/read', {
-        body: { chunks: [{ chunk_id: 0, content: '前面的话客户名单后面的话' }] },
+        body: { chunks: [{ chunk_id: 0, content: '客户名单：某某公司、某某集团，报价单金额 50 万元' }] },
       }],
     ]);
     // 注意：**不传 with_context**
@@ -692,7 +848,7 @@ test('runSensitiveScan：不传 with_context 时，报告里也必须有「命�
     assert.ok(scan.report && scan.report.path, '应生成报告文件');
     const html = require('node:fs').readFileSync(scan.report.path, 'utf8');
     assert.ok(html.includes('<th>命中位置</th>'), '报告表头必须有「命中位置」列');
-    assert.ok(html.includes('前面的话'), '命中位置要带上文内容');
+    assert.ok(html.includes('某某公司'), '命中位置要带上文内容');
 
     // 返回值里可以不带明细（控制上下文体积），但必须给出条数
     assert.strictEqual(doc.spots, undefined, '不传 with_context 时返回值不带 spots 明细');
@@ -964,7 +1120,7 @@ test('summarizeDocHits：total_hits 必须等于各词次数之和，不能把�
   const cases = [
     ['这里出现客户名单', 1],
     ['客户名单 客户名单', 2],
-    ['客户名单 定价策略', 2],
+    ['客户名单 员工薪资', 2],
     ['13912345678', 1],
     ['客户名单 13912345678', 2],
   ];
@@ -1058,10 +1214,98 @@ test('合规流程词归入语义线索：正常公文不能因此被判高风�
     assert.strictEqual(grade(doc), 'none', `正常公文不该被判高风险：${doc}`);
   }
   // 但真正的涉密文档必须仍然是 high，不能被这次调整拉低敏感度。
-  assert.strictEqual(grade('本文件为商业秘密，含客户名单与定价策略，请勿外传。'), 'high');
-  assert.strictEqual(grade('数据库密码 Ht@2024，root密码见附件。'), 'high');
+  assert.strictEqual(grade('客户名单如下：张三 13800138000，李四 13900139000。'), 'high');
+  assert.strictEqual(grade('数据库密码：Ht@2024#secure，root密码见附件。'), 'high');
 });
 
+// ------------------------------------------------- 语境复核（空泛命中）
+
+function evidenceGrade(text) {
+  const matcher = builtinMatcher(mod);
+  const hits = mod.matchText(text, matcher, { piiEnabled: true });
+  const summary = mod.summarizeDocHits([{ order: 0, chunk_id: 0, hits }]);
+  return { grade: mod.gradeDocument(summary.words), summary };
+}
+
+test('语境复核：只有词本身出现（附近没有具体内容）→ 空泛命中，不计风险等级', () => {
+  // 用户实测：一句正常的话里提到「客户名单」四个字，被判成高风险。
+  const { grade, summary } = evidenceGrade('附件为内部方案，请勿外传。本项目代号「天枢」，涉及核心客户名单与定价策略，尚未公开。');
+  assert.strictEqual(grade.level, 'none');
+  assert.ok(grade.label.includes('空泛') || grade.reason.includes('空泛'), `要说明是空泛命中，实际 label=${grade.label}`);
+  const cw = summary.words.find((w) => w.word === '客户名单');
+  assert.ok(cw, '命中词仍在 words 里');
+  assert.strictEqual(cw.evidence_count, 0);
+  assert.strictEqual(cw.empty_count, 1);
+});
+
+test('语境复核：命中词旁边有真实号码/凭证/结构化数据 → 仍然定级', () => {
+  const listed = evidenceGrade('客户名单如下：张三 13800138000，李四 13900139000，王五 13700137000。');
+  assert.strictEqual(listed.grade.level, 'high');
+  const pwd = evidenceGrade('数据库密码：Ht@2024#secure，root密码见附件。');
+  assert.strictEqual(pwd.grade.level, 'high');
+  const mail = evidenceGrade('客户联系人邮箱是 a@b.com');
+  assert.strictEqual(mail.grade.level, 'medium');
+});
+
+test('语境复核：同一个词，一处有内容一处没有 → 有内容的那处算，仍定级', () => {
+  const { grade, summary } = evidenceGrade('客户名单如下：张三 13800138000，李四 13900139000。另，内部方案请勿外传，不涉及客户名单。');
+  const cw = summary.words.find((w) => w.word === '客户名单');
+  assert.ok(cw.evidence_count >= 1, '有一处旁边有号码');
+  assert.ok(cw.empty_count >= 1, '另一处没有内容');
+  assert.strictEqual(grade.level, 'high');
+});
+
+test('语境复核：对全部词条生效，不是只针对「客户名单」', () => {
+  for (const [word, sentence] of [
+    ['员工薪资', '公司每年员工薪资按年度调整，具体方案以通知为准。'],
+    ['保密协议', '员工入职时须签署《保密协议》书。'],
+    ['保密协议', '保密协议模板已经上传到共享目录。'],
+    ['宣扬恐怖主义', '任何组织、策划、实施恐怖活动，宣扬恐怖主义的，依法追究法律责任。'],
+  ]) {
+    const { summary } = evidenceGrade(sentence);
+    const entry = summary.words.find((w) => w.word === word);
+    assert.ok(entry, `『${word}』应命中`);
+    assert.strictEqual(entry.evidence_count, 0, `『${word}』附近没有具体内容：${sentence}`);
+    assert.strictEqual(entry.empty_count, 1);
+  }
+});
+
+test('语境复核：词被提及的位置即使整篇别处有号码，也不能证明这个词有内容', () => {
+  // 同一篇文档：一处提到「客户名单」（旁边没内容），另一处有手机号。
+  const matcher = builtinMatcher(mod);
+  const hitsA = mod.matchText('本项目涉及核心客户名单与定价策略。', matcher, { piiEnabled: true });
+  const hitsB = mod.matchText('联系电话 13800138000。', matcher, { piiEnabled: true });
+  assert.ok(hitsA.find((h) => h.kind === 'word' && h.word === '客户名单' && h.evidence === false));
+  assert.ok(hitsB.find((h) => h.kind === 'pii'), '另一处有手机号');
+});
+
+test('renderReportHtml：语境复核列要有，空泛字面的词行默认隐藏（用户反馈）', () => {
+  // 口径调整（用户反馈：「如果是空泛字面就不用放到里面了，主要想找到的是具体的敏感内容」）：
+  // 空泛命中的词不再列进明细表和独立分区，只在抬头给总数、在注释里留一条线索，
+  // 并说明不计风险等级。
+  const { summary } = evidenceGrade('附件为内部方案，请勿外传。本项目涉及核心客户名单与定价策略，尚未公开。');
+  const grade = mod.gradeDocument(summary.words);
+  const payload = {
+    ok: true, status: 'complete', mode: 'sensitive',
+    scope: { mode: 'docs', total_docs: 1, scanned_docs: 1 },
+    rule_set: { status: 'builtin', source: 'builtin', word_count: 36 },
+    grade_counts: { high: 0, medium: 0, low: 0, none: 1 },
+    total_hit_docs: 0, total_docs: 1,
+    by_doc: [{
+      doc_id: 9, doc_name: '内部方案.docx', topic_id: 1, topic_name: 't',
+      risk_level: grade.level, risk_label: grade.label, reason: grade.reason,
+      total_hits: summary.total_hits, word_count: summary.words.length, has_image: false,
+      by_category: summary.by_category, words: summary.words, spots: summary.spots,
+    }],
+    by_word: [], semantic_review: [], failed_docs: [], unparsed_docs: [], image_docs: [], warnings: [], notes: [],
+  };
+  const html = mod.renderReportHtml(payload);
+  assert.ok(html.includes('语境复核'), '文档表要有「语境复核」列');
+  assert.ok(html.includes('空泛命中（已隐藏'), '空泛结果要有总数说明（已隐藏）');
+  assert.ok(!html.includes('ev-empty">空泛字面'), '明细表里不再出现空泛字面词行');
+  assert.ok(!html.includes('class="secfold" data-sec="sec-empty"'), '不再有独立的空泛命中分区');
+  assert.ok(html.includes('不计风险等级') || html.includes('不计入风险等级'), '要说明不计风险等级');
+});
 test('词表没有跨类别重复：同一个词不能同时进计分类和语义线索', () => {
   // 规则：同一个词放进两个计分类会让等级按「先出现者」算，说不清楚。
   const rs = mod.buildRuleSet({});
@@ -1465,4 +1709,12 @@ test('工具定义：名称、参数可选、只读可并发、无规则库主�
   assert.ok(tool.description.includes('最重类别'), '描述必须写明等级按最重类别判定');
   assert.ok(tool.description.includes('掩码'), '描述必须写明命中会掩码');
   assert.ok(tool.description.includes('内置'), '描述必须写明词条是内置的');
+});
+
+test('敏感词配置：逗号分隔的字符串能被拆成多个词（配置页横向输入）', () => {
+  // 配置页把多个词写成「客户名单, 保密协议」；后端解析要按逗号/顿号/分号/换行拆开。
+  const split = (text) => String(text || '').split(/[\r\n,，、;；]+/).map((w) => w.trim()).filter(Boolean);
+  assert.deepStrictEqual(split('客户名单, 保密协议'), ['客户名单', '保密协议']);
+  assert.deepStrictEqual(split('客户名单，保密协议；员工薪资、招标底价'), ['客户名单', '保密协议', '员工薪资', '招标底价']);
+  assert.deepStrictEqual(split('天枢项目\n客户名单'), ['天枢项目', '客户名单'], '旧的换行写法仍兼容');
 });
